@@ -18,6 +18,8 @@ mod memo;
 mod serialize;
 mod sighash;
 mod unmined;
+#[cfg(zcash_unstable = "nu8")]
+mod v7;
 
 #[cfg(any(test, feature = "proptest-impl"))]
 #[allow(clippy::unwrap_in_result)]
@@ -965,20 +967,16 @@ fn deserialize_and_check<R: std::io::Read>(
     let mut header = [0u8; 4];
     limited.read_exact(&mut header)?;
     let header_value = u32::from_le_bytes(header);
-    let with_header = std::io::Read::chain(&header[..], limited);
 
     #[cfg(zcash_unstable = "nu8")]
     if header_value == TxVersion::V7.header() {
-        // SDK vectors grow from bytes actually read. Each framed bundle's initial
-        // allocation also has its own block-size cap, independently of `Take`.
-        //
-        // Full validation checks the registry and activation before computing the
-        // txid, and checks local consensus rules before returning the transaction.
-        let inner = zp_tx::Transaction::read_and_validate_v7(with_header)
+        let wire = v7::read_envelope(header, limited.into_inner())?;
+        let inner = zp_tx::Transaction::read_and_validate_v7(wire.as_slice())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         return Transaction::from_supported(inner);
     }
 
+    let with_header = std::io::Read::chain(&header[..], limited);
     let inner = if header_value == TxVersion::V4.header() {
         let mut recording = RecordingReader::new(with_header);
         match zp_tx::Transaction::read(&mut recording, branch_id) {

@@ -28,9 +28,13 @@ const COINBASE: &str = concat!(
 fn coinbase_vector_round_trips_and_matches_pinned_digests() {
     let wire = hex::decode(COINBASE).unwrap();
     let mut stream = wire.clone();
+    stream.extend_from_slice(&wire);
     stream.push(0x42);
     let mut reader = stream.as_slice();
     let tx = Transaction::zcash_deserialize(&mut reader).unwrap();
+    assert_eq!(reader, &stream[wire.len()..]);
+    let second = Transaction::zcash_deserialize(&mut reader).unwrap();
+    assert_eq!(tx.unmined_id(), second.unmined_id());
     assert_eq!(reader, &[0x42], "the next object in the stream is unread");
     let with_context =
         Transaction::zcash_deserialize_with_context(wire.as_slice(), &BranchId::Canopy).unwrap();
@@ -265,17 +269,15 @@ fn full_validator_rejects_unsupported_and_noncanonical_wire_entries() {
     invalid[19..27].fill(0);
     rejects(&invalid); // zero deltas must be omitted
 
-    // The decoded key is itself unsupported; a value-conservation error would
-    // not establish that full validation checked the registry.
-    for (bundle_type, error) in [
-        (6, "bundleType 6 is not activated"),
-        (99, "bundleType 99 is not registered"),
-    ] {
+    for bundle_type in [6, 99] {
         let mut invalid = wire.clone();
         invalid[16] += 1;
         invalid.splice(37..37, [bundle_type, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
         let err = Transaction::zcash_deserialize(invalid.as_slice()).unwrap_err();
-        assert!(err.to_string().contains(error), "{err}");
+        assert!(
+            err.to_string().contains("unsupported V7 map bundle type"),
+            "{err}",
+        );
     }
 
     let mut invalid = wire.clone();
@@ -285,8 +287,7 @@ fn full_validator_rejects_unsupported_and_noncanonical_wire_entries() {
     invalid[39] = 1;
     let err = Transaction::zcash_deserialize(invalid.as_slice()).unwrap_err();
     assert!(
-        err.to_string()
-            .contains("bundleVariant 1 is not registered"),
+        err.to_string().contains("unsupported V7 bundle variant"),
         "{err}"
     );
 
