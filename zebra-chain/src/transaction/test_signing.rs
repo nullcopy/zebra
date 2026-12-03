@@ -58,6 +58,12 @@ impl TransparentSigningKey {
             _ => unreachable!("a public key always hashes to a P2PKH address"),
         }
     }
+
+    /// Registers this key with an SDK builder's signing set and returns its public key.
+    #[cfg(zcash_unstable = "nu8")]
+    pub fn add_to_signing_set(&self, signing_set: &mut TransparentSigningSet) -> PublicKey {
+        signing_set.add_key(self.secret)
+    }
 }
 
 impl Transaction {
@@ -143,7 +149,7 @@ impl Transaction {
             None,
             None,
         );
-        let sighash_data = PrecomputedSighashData::new(unauthed_tx);
+        let sighash_data = PrecomputedSighashData::new(unauthed_tx, &())?;
         let signed_bundle = sighash_data
             .tx()
             .transparent_bundle()
@@ -152,7 +158,7 @@ impl Transaction {
             .apply_signatures(
                 |input| {
                     *sighash_data
-                        .signature_hash(&SignableInput::Transparent(input))
+                        .signature_hash(&SignableInput::transparent(version, input))
                         .as_ref()
                 },
                 &signing_set,
@@ -170,6 +176,6 @@ impl Transaction {
         )
         .freeze()?;
 
-        Ok(Self(signed_tx))
+        Ok(Self::from_supported(signed_tx)?)
     }
 }

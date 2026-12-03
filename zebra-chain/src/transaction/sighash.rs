@@ -10,7 +10,7 @@ use super::Transaction;
 use crate::parameters::NetworkUpgrade;
 use crate::{transparent, Error};
 
-use crate::primitives::zcash_primitives::{sighash, sighash_v4_raw, PrecomputedTxData};
+use crate::primitives::zcash_primitives::{sighash_v4_raw, try_sighash, PrecomputedTxData};
 
 bitflags::bitflags! {
     /// The different SigHash types, as defined in <https://zips.z.cash/zip-0143>
@@ -83,13 +83,9 @@ pub struct SigHasher {
 impl SigHasher {
     /// Create a new SigHasher for the given transaction.
     ///
-    /// # Panics
-    ///
-    /// - If `trans` can't be converted to its `librustzcash` equivalent. This could happen, for
-    ///   example, if `trans` contains the `nConsensusBranchId` field, and `nu` doesn't match it.
-    ///   More details in [`PrecomputedTxData::new`].
-    /// - If `nu` doesn't contain a consensus branch id convertible to its `librustzcash`
-    ///   equivalent.
+    /// Returns an error if the network upgrade has no supported branch ID, the transaction's
+    /// encoded branch ID does not match it, the previous-output context is incomplete, or
+    /// the transaction's effecting data cannot be digested.
     pub fn new(
         trans: &Transaction,
         nu: NetworkUpgrade,
@@ -106,22 +102,60 @@ impl SigHasher {
     ///
     /// The `input_index_script_code` tuple indicates the index of the
     /// transparent Input for which we are producing a sighash and the
-    /// respective script code being validated, or None if it's a shielded
-    /// input.
+    /// respective script code being validated, or None for a pre-v7 shielded signature.
     ///
     /// # Panics
     ///
-    /// - if the input index is out of bounds for self.inputs()
+    /// Panics if there is no sighash for the supplied context. Use [`Self::try_sighash`]
+    /// when the inputs are not already validated.
     pub fn sighash(
         &self,
         hash_type: HashType,
         input_index_script_code: Option<(usize, Vec<u8>)>,
     ) -> SigHash {
-        sighash(
+        self.try_sighash(hash_type, input_index_script_code)
+            .expect("the caller supplies a valid signature context for the transaction version")
+    }
+
+    /// Calculate a transparent or pre-v7 shielded signature hash.
+    ///
+    /// For v7, a transparent signature requires [`HashType::ALL`]. The script interpreter must
+    /// separately enforce the raw signature hash-type byte. Use the pool-specific methods for
+    /// v7 shielded signatures.
+    pub fn try_sighash(
+        &self,
+        hash_type: HashType,
+        input_index_script_code: Option<(usize, Vec<u8>)>,
+    ) -> Result<SigHash, Error> {
+        try_sighash(
             &self.precomputed_tx_data,
             hash_type,
             input_index_script_code,
         )
+    }
+
+    /// Returns the v7 Sapling spend hashes in bundle order and the distinct binding hash.
+    ///
+    /// Returns an error if the version, bundle, or signature indices are invalid.
+    #[cfg(zcash_unstable = "nu8")]
+    pub fn v7_sapling_sighashes(&self) -> Result<(Vec<[u8; 32]>, SigHash), Error> {
+        self.precomputed_tx_data.v7_sapling_sighashes()
+    }
+
+    /// Returns the v7 Orchard action hashes in bundle order and the distinct binding hash.
+    ///
+    /// Returns an error if the version, bundle, or signature indices are invalid.
+    #[cfg(zcash_unstable = "nu8")]
+    pub fn v7_orchard_sighashes(&self) -> Result<(Vec<[u8; 32]>, SigHash), Error> {
+        self.precomputed_tx_data.v7_orchard_sighashes()
+    }
+
+    /// Returns the v7 Ironwood action hashes in bundle order and the distinct binding hash.
+    ///
+    /// Returns an error if the version, bundle, or signature indices are invalid.
+    #[cfg(zcash_unstable = "nu8")]
+    pub fn v7_ironwood_sighashes(&self) -> Result<(Vec<[u8; 32]>, SigHash), Error> {
+        self.precomputed_tx_data.v7_ironwood_sighashes()
     }
 
     /// Calculate the sighash for the current pre-V5 (V4) transaction using the

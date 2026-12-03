@@ -433,6 +433,10 @@ const NETWORK_UPGRADES_IN_ORDER: &[NetworkUpgrade] = &[
     Nu6_3,
     #[cfg(any(test, feature = "zebra-test"))]
     Nu7,
+    #[cfg(zcash_unstable = "nu8")]
+    Nu8,
+    #[cfg(zcash_unstable = "zfuture")]
+    ZFuture,
 ];
 
 #[test]
@@ -444,11 +448,12 @@ fn network_upgrade_iter_matches_order_constant() {
 }
 
 #[test]
-fn full_activation_list_contains_all_upgrades() {
-    let network = Network::Mainnet;
-    let full_list = network.full_activation_list();
-
-    assert_eq!(full_list.len(), NetworkUpgrade::iter().count());
+fn full_activation_list_preserves_public_schedules() {
+    assert_eq!(Mainnet.full_activation_list(), MAINNET_ACTIVATION_HEIGHTS);
+    assert_eq!(
+        Network::new_default_testnet().full_activation_list(),
+        TESTNET_ACTIVATION_HEIGHTS,
+    );
 }
 
 /// Minimum difficulty keeps its historical start gate and strict timestamp boundary through NU7.

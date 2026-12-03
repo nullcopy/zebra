@@ -1,5 +1,7 @@
 pub mod database;
 pub mod network;
+#[cfg(zcash_unstable = "nu8")]
+pub mod nu8;
 pub mod regtest;
 pub mod rpc;
 pub mod sync;

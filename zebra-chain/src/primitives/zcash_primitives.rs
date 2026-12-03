@@ -1,9 +1,15 @@
 //! Contains code that interfaces with the zcash_primitives crate from
 //! librustzcash.
 
-use std::{io, ops::Deref, sync::Arc};
+use std::{io, sync::Arc};
 
-use zcash_primitives::transaction::{self as zp_tx, sighash::PrecomputedSighashData};
+#[cfg(zcash_unstable = "nu8")]
+use zcash_primitives::transaction::sighash::V7SignatureContext;
+use zcash_primitives::transaction::{
+    self as zp_tx,
+    sighash::{PrecomputedSighashData, SignableInput},
+    TxVersion,
+};
 use zcash_protocol::value::{BalanceError, ZatBalance, Zatoshis};
 use zcash_script::script;
 
@@ -32,7 +38,7 @@ impl zcash_transparent::bundle::Authorization for TransparentAuth {
 
 // In this block we convert our Output to a librustzcash to TxOut.
 // (We could do the serialize/deserialize route but it's simple enough to convert manually)
-impl zcash_transparent::sighash::TransparentAuthorizingContext for TransparentAuth {
+impl zcash_transparent::sighash::TransparentAuthorizingContext<Zatoshis> for TransparentAuth {
     fn input_amounts(&self) -> Vec<Zatoshis> {
         self.all_prev_outputs
             .iter()
@@ -143,15 +149,12 @@ impl zp_tx::Authorization for PrecomputedAuth {
     type TransparentAuth = TransparentAuth;
     type SaplingAuth = sapling_crypto::bundle::Authorized;
     type OrchardAuth = orchard::bundle::Authorized;
-
-    #[cfg(zcash_unstable = "zfuture")]
-    type TzeAuth = zp_tx::components::tze::Authorized;
 }
 
 // End of (mostly) copied code
 
 /// Convert a Zebra transparent::Output into a librustzcash one.
-impl TryFrom<&transparent::Output> for zcash_transparent::bundle::TxOut {
+impl TryFrom<&transparent::Output> for zcash_transparent::bundle::TxOut<Zatoshis> {
     type Error = io::Error;
 
     #[allow(clippy::unwrap_in_result)]
@@ -160,12 +163,12 @@ impl TryFrom<&transparent::Output> for zcash_transparent::bundle::TxOut {
             .zcash_serialize_to_vec()
             .expect("zcash_primitives and Zebra transparent output formats must be compatible");
 
-        zcash_transparent::bundle::TxOut::read(&mut serialized_output_bytes.as_slice())
+        zp_tx::components::transparent::read_txout(serialized_output_bytes.as_slice())
     }
 }
 
 /// Convert a Zebra transparent::Output into a librustzcash one.
-impl TryFrom<transparent::Output> for zcash_transparent::bundle::TxOut {
+impl TryFrom<transparent::Output> for zcash_transparent::bundle::TxOut<Zatoshis> {
     type Error = io::Error;
 
     // The borrow is actually needed to use TryFrom<&transparent::Output>
@@ -237,7 +240,7 @@ impl PrecomputedTxData {
 
         // For V5+ transactions, the branch_id is embedded and must match.
         // For V4 transactions, use the network upgrade's branch_id for the sighash.
-        let tx_branch_id = tx.inner().deref().consensus_branch_id();
+        let tx_branch_id = tx.inner().consensus_branch_id();
         if tx.version() >= 5 && tx_branch_id != branch_id {
             return Err(Error::InvalidConsensusBranchId);
         }
@@ -254,43 +257,50 @@ impl PrecomputedTxData {
         branch_id: zcash_protocol::consensus::BranchId,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
     ) -> Result<PrecomputedTxData, Error> {
-        let inner = tx.inner();
+        let data = tx.inner().clone().into_data();
+        // Older formats do not encode a branch ID and must use the verifier's branch. Never
+        // reconstruct a newer format here: v7 includes value-pool deltas and a coinbase bundle,
+        // neither of which is represented by the legacy constructor.
+        let data = if tx.version() < 5 && data.consensus_branch_id() != branch_id {
+            zp_tx::TransactionData::<zp_tx::Authorized>::from_parts(
+                data.version(),
+                branch_id,
+                data.lock_time(),
+                data.expiry_height(),
+                data.transparent_bundle().cloned(),
+                data.sprout_bundle().cloned(),
+                data.sapling_bundle().cloned(),
+                data.orchard_bundle().cloned(),
+            )
+        } else {
+            data
+        };
 
-        // Clone the transaction to get an owned TransactionData we can transform.
-        // Reconstruct with the correct branch_id (the stored value may differ for
-        // V1-V4 transactions that were parsed without network context).
-        //
-        // The rebuild must preserve every bundle: losing the Ironwood one would leave
-        // `PrecomputedTxData::ironwood_bundle` empty, and the verifier queues an Ironwood proof
-        // check only when that returns `Some`.
-        let data = inner.clone().into_data();
-        let data_with_branch_id = crate::transaction::compat::transaction_data_from_parts(
-            data.version(),
-            branch_id,
-            data.lock_time(),
-            data.expiry_height(),
-            data.transparent_bundle().cloned(),
-            data.sprout_bundle().cloned(),
-            data.sapling_bundle().cloned(),
-            data.orchard_bundle().cloned(),
-            data.ironwood_bundle().cloned(),
+        #[cfg(zcash_unstable = "nu8")]
+        if data.version() == TxVersion::V7 {
+            let input_count = data.transparent_bundle().map_or(0, |b| b.vin.len());
+            if input_count != all_previous_outputs.len() {
+                return Err(Error::Conversion(
+                    "incorrect v7 previous-output count".into(),
+                ));
+            }
+            check_v7_index_count(input_count)?;
+        }
+
+        let tx_data = data.map_authorization(
+            MapTransparent {
+                auth: TransparentAuth {
+                    all_prev_outputs: all_previous_outputs.clone(),
+                },
+            },
+            IdentityMap,
+            IdentityMap,
         );
 
-        let tx_data: zp_tx::TransactionData<PrecomputedAuth> = data_with_branch_id
-            .map_authorization(
-                MapTransparent {
-                    auth: TransparentAuth {
-                        all_prev_outputs: all_previous_outputs.clone(),
-                    },
-                },
-                IdentityMap,
-                IdentityMap,
-                #[cfg(zcash_unstable = "zfuture")]
-                (),
-            );
-
+        // A full validator does not obtain unresolved bundle digests from external providers.
         Ok(PrecomputedTxData {
-            sighash_data: PrecomputedSighashData::new(tx_data),
+            sighash_data: PrecomputedSighashData::new(tx_data, &())
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
             all_previous_outputs,
         })
     }
@@ -318,19 +328,90 @@ impl PrecomputedTxData {
     ) -> Option<sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>> {
         self.sighash_data.tx().sapling_bundle().cloned()
     }
+
+    #[cfg(zcash_unstable = "nu8")]
+    pub(crate) fn v7_sapling_sighashes(&self) -> Result<(Vec<[u8; 32]>, SigHash), Error> {
+        let count = self
+            .sighash_data
+            .tx()
+            .sapling_bundle()
+            .map(|bundle| bundle.shielded_spends().len());
+        self.v7_bundle_sighashes(
+            count,
+            |index| V7SignatureContext::SaplingSpend { index },
+            V7SignatureContext::SaplingBinding,
+        )
+    }
+
+    #[cfg(zcash_unstable = "nu8")]
+    pub(crate) fn v7_orchard_sighashes(&self) -> Result<(Vec<[u8; 32]>, SigHash), Error> {
+        let count = self
+            .sighash_data
+            .tx()
+            .orchard_bundle()
+            .map(|b| b.actions().len());
+        self.v7_bundle_sighashes(
+            count,
+            |index| V7SignatureContext::OrchardAction { index },
+            V7SignatureContext::OrchardBinding,
+        )
+    }
+
+    #[cfg(zcash_unstable = "nu8")]
+    pub(crate) fn v7_ironwood_sighashes(&self) -> Result<(Vec<[u8; 32]>, SigHash), Error> {
+        let count = self
+            .sighash_data
+            .tx()
+            .ironwood_bundle()
+            .map(|b| b.actions().len());
+        self.v7_bundle_sighashes(
+            count,
+            |index| V7SignatureContext::IronwoodAction { index },
+            V7SignatureContext::IronwoodBinding,
+        )
+    }
+
+    #[cfg(zcash_unstable = "nu8")]
+    fn v7_bundle_sighashes(
+        &self,
+        count: Option<usize>,
+        indexed_context: impl Fn(usize) -> V7SignatureContext<'static>,
+        binding_context: V7SignatureContext<'static>,
+    ) -> Result<(Vec<[u8; 32]>, SigHash), Error> {
+        if self.sighash_data.tx().version() != TxVersion::V7 {
+            return Err(Error::Conversion("ZIP 248 sighashes require v7".into()));
+        }
+        let count = count.ok_or_else(|| Error::Conversion("missing shielded bundle".into()))?;
+        check_v7_index_count(count)?;
+
+        let hash = |context| {
+            *self
+                .sighash_data
+                .signature_hash(&SignableInput::V7(context))
+                .as_ref()
+        };
+        let indexed = (0..count)
+            .map(|index| hash(indexed_context(index)))
+            .collect();
+        Ok((indexed, SigHash(hash(binding_context))))
+    }
 }
 
-/// Internal error type returned by [`sighash_inner`] when a sighash request
-/// violates one of the documented preconditions of [`sighash`] or
-/// [`sighash_v4_raw`].
-///
-/// Public callers (`SigHasher::sighash`, `SigHasher::sighash_v4_raw`) document
-/// these conditions as panics, so they unwrap the result at the public
-/// boundary. Keeping the internal code `Result`-shaped avoids spreading
-/// `.expect()` calls across multiple locations whose justifications all
-/// depend on the same caller invariants.
+/// Checks that every index in a v7 signature vector is encodable as a u16.
+#[cfg(zcash_unstable = "nu8")]
+fn check_v7_index_count(count: usize) -> Result<(), Error> {
+    u16::try_from(count.saturating_sub(1))
+        .map(|_| ())
+        .map_err(|_| Error::Conversion("v7 signature index exceeds u16".into()))
+}
+
+/// A signature context that the SDK cannot hash for the prepared transaction.
 #[derive(Debug)]
 enum SighashError {
+    InvalidHashType,
+    PreOverwinter,
+    #[cfg(zcash_unstable = "nu8")]
+    InvalidV7Context,
     /// Caller passed an `input_index` greater than or equal to the number of
     /// transparent inputs the caller declared in `all_previous_outputs`.
     InputIndexOutOfBounds {
@@ -362,6 +443,12 @@ enum SighashError {
 impl std::fmt::Display for SighashError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidHashType => f.write_str("invalid signature hash type"),
+            Self::PreOverwinter => f.write_str("signature hashing requires Overwinter or later"),
+            #[cfg(zcash_unstable = "nu8")]
+            Self::InvalidV7Context => f.write_str(
+                "v7 requires a pool-specific signature context or an in-range SIGHASH_ALL transparent input",
+            ),
             Self::InputIndexOutOfBounds {
                 input_index,
                 input_count,
@@ -396,51 +483,38 @@ impl std::fmt::Display for SighashError {
 
 impl std::error::Error for SighashError {}
 
-/// Compute a signature hash using librustzcash.
-///
-/// # Inputs
-///
-/// - `precomputed_tx_data`: precomputed data for the transaction whose
-///   signature hash is being computed.
-/// - `hash_type`: the type of hash (SIGHASH) being used.
-/// - `input_index_script_code`: a tuple with the index of the transparent Input
-///   for which we are producing a sighash and the respective script code being
-///   validated, or None if it's a shielded input.
-///
-/// # Panics
-///
-/// - if `input_index_script_code` is `Some((input_index, _))` and `input_index`
-///   is out of bounds for `precomputed_tx_data.all_previous_outputs`. The
-///   public callers in `zebra-chain` document this as a precondition.
-/// - if the previous output at `input_index` has a value that cannot be
-///   converted to `Zatoshis`. Output values are validated before sighash
-///   computation, so this branch is unreachable in practice.
+/// Computes a signature hash using the context supplied by a test vector.
+#[cfg(test)]
 pub(crate) fn sighash(
     precomputed_tx_data: &PrecomputedTxData,
     hash_type: HashType,
     input_index_script_code: Option<(usize, Vec<u8>)>,
 ) -> SigHash {
-    sighash_inner(
-        precomputed_tx_data,
-        hash_type.try_into().expect("hash type should be canonical"),
-        input_index_script_code,
-    )
-    .expect(
-        "sighash precondition violated: callers must pass an in-bounds \
-         input_index when computing a transparent sighash, and the transaction \
-         must contain the transparent input being signed",
-    )
+    try_sighash(precomputed_tx_data, hash_type, input_index_script_code)
+        .expect("sighash tests supply the context from the transaction's test vector")
+}
+
+pub(crate) fn try_sighash(
+    precomputed_tx_data: &PrecomputedTxData,
+    hash_type: HashType,
+    input_index_script_code: Option<(usize, Vec<u8>)>,
+) -> Result<SigHash, Error> {
+    let hash_type = hash_type
+        .try_into()
+        .map_err(|_| Error::Conversion(SighashError::InvalidHashType.to_string()))?;
+    sighash_inner(precomputed_tx_data, hash_type, input_index_script_code)
+        .map_err(|err| Error::Conversion(err.to_string()))
 }
 
 /// Compute a pre-V5 (V4) signature hash using the raw `hash_type` byte.
 ///
 /// `zcashd` serializes the full raw byte into the V4 sighash preimage and only
 /// masks with `SIGHASH_MASK` (0x1f) for selection logic. Callers handling V5+
-/// transactions must use [`sighash`] instead so ZIP-244 strictness is enforced.
+/// transactions must use [`try_sighash`] instead.
 ///
 /// # Panics
 ///
-/// Same preconditions as [`sighash`].
+/// Panics if the transaction or input index cannot be used for signature hashing.
 pub(crate) fn sighash_v4_raw(
     precomputed_tx_data: &PrecomputedTxData,
     raw_hash_type: u8,
@@ -458,27 +532,32 @@ pub(crate) fn sighash_v4_raw(
     )
 }
 
-/// Internal sighash computation that surfaces precondition violations through
-/// `Result` instead of spreading `.expect()` calls across multiple sites.
-///
-/// All callers in `zebra-chain` unwrap the returned `Result` at the public
-/// boundary, but funnelling the error variants through one type makes it
-/// obvious which preconditions each call site relies on.
+/// Checks the version and indices before passing the context to the SDK.
 fn sighash_inner(
     precomputed_tx_data: &PrecomputedTxData,
     sighash_type: zcash_transparent::sighash::SighashType,
     input_index_script_code: Option<(usize, Vec<u8>)>,
 ) -> Result<SigHash, SighashError> {
+    let version = precomputed_tx_data.sighash_data.tx().version();
+    if matches!(version, TxVersion::Sprout(_)) {
+        return Err(SighashError::PreOverwinter);
+    }
+
+    #[cfg(zcash_unstable = "nu8")]
+    if version == TxVersion::V7
+        && (sighash_type.encode() != zcash_transparent::sighash::SIGHASH_ALL
+            || input_index_script_code
+                .as_ref()
+                .is_none_or(|(index, _)| u16::try_from(*index).is_err()))
+    {
+        return Err(SighashError::InvalidV7Context);
+    }
+
     let lock_script: zcash_transparent::address::Script;
     let unlock_script: zcash_transparent::address::Script;
     let signable_input = match input_index_script_code {
         Some((input_index, script_code)) => {
-            // The `all_previous_outputs` vector is supplied by the caller in
-            // 1:1 correspondence with `tx.inputs()`, and the transparent
-            // bundle was produced by round-tripping the same transaction
-            // bytes through `zcash_primitives::Transaction::read`. Both have
-            // length equal to `tx.inputs().len()`, so an out-of-bounds index
-            // is a caller error that should be reported once here.
+            // The spent outputs and bundle inputs both follow transaction input order.
             let all_prev_outputs_len = precomputed_tx_data.all_previous_outputs.len();
             let output = precomputed_tx_data
                 .all_previous_outputs
@@ -487,12 +566,6 @@ fn sighash_inner(
                     input_index,
                     input_count: all_prev_outputs_len,
                 })?;
-            // `zcash_primitives::Transaction::read` returns
-            // `transparent_bundle = None` only when both `vin` and `vout` are
-            // empty. The caller only reaches this branch with `Some(_)` when
-            // the transaction has at least one transparent input, so reaching
-            // a `None` here means the caller violated the precondition or
-            // librustzcash changed its behaviour.
             let bundle = precomputed_tx_data
                 .sighash_data
                 .tx()
@@ -517,9 +590,9 @@ fn sighash_inner(
                 bundle_vin_len: bundle.vin.len(),
                 all_prev_outputs_len,
             })?;
-            zp_tx::sighash::SignableInput::Transparent(from_parts)
+            SignableInput::transparent(version, from_parts)
         }
-        None => zp_tx::sighash::SignableInput::Shielded,
+        None => SignableInput::Shielded,
     };
 
     Ok(SigHash(
@@ -528,4 +601,43 @@ fn sighash_inner(
             .signature_hash(&signable_input)
             .as_ref(),
     ))
+}
+
+#[cfg(all(test, zcash_unstable = "nu8"))]
+mod tests {
+    use super::*;
+    use crate::transaction::CoinbaseBundle;
+
+    #[test]
+    fn v7_precomputation_preserves_coinbase_effects() {
+        let coinbase = CoinbaseBundle::from_parts(
+            100u32.into(),
+            Zatoshis::const_from_u64(10),
+            Zatoshis::ZERO,
+            vec![0xaa, 0xbb],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let output = transparent::Output::new(Amount::try_from(10).unwrap(), Script::new(&[0x51]));
+        let tx = Transaction::test_v7_coinbase(coinbase, vec![output], Amount::zero());
+        let precomputed =
+            PrecomputedTxData::new(&tx, NetworkUpgrade::Nu8, Arc::new(vec![])).unwrap();
+        let prepared = precomputed.sighash_data.tx();
+
+        assert_eq!(prepared.coinbase_bundle(), tx.coinbase_bundle());
+        assert!(prepared
+            .value_pool_deltas()
+            .iter()
+            .eq(tx.value_pool_deltas().iter()));
+        assert!(prepared.transparent_bundle().unwrap().vin.is_empty());
+    }
+
+    #[test]
+    fn v7_index_count_allows_the_last_representable_index() {
+        let max_count = usize::from(u16::MAX) + 1;
+        assert!(check_v7_index_count(0).is_ok());
+        assert!(check_v7_index_count(max_count).is_ok());
+        assert!(check_v7_index_count(max_count + 1).is_err());
+    }
 }

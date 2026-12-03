@@ -1,6 +1,9 @@
 //! Balances in chain value pools and transaction value pools.
 
-use crate::amount::{self, Amount, Constraint, NegativeAllowed, NonNegative};
+use crate::{
+    amount::{self, Amount, Constraint, NegativeAllowed, NonNegative},
+    transaction::Transaction,
+};
 
 use core::fmt;
 
@@ -8,7 +11,9 @@ use core::fmt;
 use std::{borrow::Borrow, collections::HashMap};
 
 #[cfg(any(test, feature = "proptest-impl"))]
-use crate::{amount::MAX_MONEY, transaction::Transaction, transparent};
+use crate::{amount::MAX_MONEY, transparent};
+#[cfg(zcash_unstable = "nu8")]
+use zcash_primitives::transaction::zip248::BundleType;
 
 #[cfg(any(test, feature = "proptest-impl"))]
 mod arbitrary;
@@ -221,6 +226,54 @@ where
 }
 
 impl ValueBalance<NegativeAllowed> {
+    /// Checks the ZIP 248 transparent delta against the balance calculated from real UTXOs.
+    ///
+    /// An omitted delta is zero, including for transactions without a transparent bundle.
+    #[cfg(zcash_unstable = "nu8")]
+    pub fn check_v7_transparent_delta(&self, tx: &Transaction) -> Result<(), ValueBalanceError> {
+        let encoded = tx
+            .value_pool_deltas()
+            .transparent_value()
+            .map_or(0, i64::from);
+        let actual = self.transparent.zatoshis();
+        if encoded != actual {
+            return Err(TransparentDeltaMismatch { encoded, actual });
+        }
+
+        Ok(())
+    }
+
+    /// Returns the non-coinbase transaction's gross fee, before the ZIP 235 contribution.
+    ///
+    /// The value balance must be calculated from spent UTXOs. For v7, the explicit fee is
+    /// checked against this balance; for earlier versions the fee is implicit.
+    pub fn transaction_fee(
+        &self,
+        _tx: &Transaction,
+    ) -> Result<Amount<NonNegative>, ValueBalanceError> {
+        #[cfg(zcash_unstable = "nu8")]
+        if _tx.version() == 7 {
+            self.check_v7_transparent_delta(_tx)?;
+
+            let delta = _tx
+                .value_pool_deltas()
+                .zec_value(BundleType::FEE)
+                .map_or(0, i64::from);
+            // ZatBalance bounds the signed delta to ±MAX_MONEY.
+            let encoded = Amount::<NonNegative>::try_from(-delta).map_err(Total)?;
+            // `total` adds in a widened accumulator. ZIP 248 requires the mathematical
+            // sum to balance, not that every intermediate sum is a valid amount.
+            let actual = self.total().map_err(Total)?.constrain().map_err(Total)?;
+            if encoded != actual {
+                return Err(FeeDeltaMismatch { encoded, actual });
+            }
+
+            return Ok(encoded);
+        }
+
+        self.remaining_transaction_value().map_err(Total)
+    }
+
     /// Assumes that this value balance is a non-coinbase transaction value balance,
     /// and returns the remaining value in the transaction value pool.
     ///
@@ -545,6 +598,24 @@ pub enum ValueBalanceError {
     /// total amount error {0}
     Total(amount::Error),
 
+    /// ZIP 248 transparent delta differs from the UTXO-based value balance.
+    #[cfg(zcash_unstable = "nu8")]
+    TransparentDeltaMismatch {
+        /// Delta encoded in the transaction.
+        encoded: i64,
+        /// Inputs minus outputs, using the UTXO values.
+        actual: i64,
+    },
+
+    /// ZIP 248 fee differs from the non-coinbase transaction's remaining value.
+    #[cfg(zcash_unstable = "nu8")]
+    FeeDeltaMismatch {
+        /// Fee encoded in the transaction.
+        encoded: Amount<NonNegative>,
+        /// Remaining value after balancing the transaction.
+        actual: Amount<NonNegative>,
+    },
+
     /// ValueBalance is unparsable
     Unparsable,
 }
@@ -560,6 +631,16 @@ impl fmt::Display for ValueBalanceError {
             Ironwood(e) => format!("ironwood amount err: {e}"),
             Nsm(e) => format!("NSM amount err: {e}"),
             Total(e) => format!("total amount err: {e}"),
+            #[cfg(zcash_unstable = "nu8")]
+            TransparentDeltaMismatch { encoded, actual } => {
+                format!(
+                    "encoded transparent delta {encoded} does not match UTXO-based delta {actual}"
+                )
+            }
+            #[cfg(zcash_unstable = "nu8")]
+            FeeDeltaMismatch { encoded, actual } => {
+                format!("encoded transaction fee {encoded} does not match actual fee {actual}")
+            }
             Unparsable => "value balance is unparsable".to_string(),
         })
     }

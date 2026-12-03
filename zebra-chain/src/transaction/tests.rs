@@ -2,4 +2,6 @@
 
 mod preallocate;
 mod prop;
+#[cfg(zcash_unstable = "nu8")]
+mod v7;
 mod vectors;

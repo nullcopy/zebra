@@ -42,7 +42,7 @@ use zebra_chain::{
 #[allow(unused_imports)]
 use zebra_chain::serialization::BytesInDisplayOrder;
 
-use zebra_consensus::{router::service_trait::BlockVerifierService, MAX_BLOCK_SIGOPS};
+use zebra_consensus::{router::service_trait::BlockVerifierService, BoxError, MAX_BLOCK_SIGOPS};
 use zebra_node_services::mempool::{self, TransactionDependencies};
 use zebra_state::GetBlockTemplateChainInfo;
 
@@ -280,12 +280,13 @@ impl BlockTemplateResponse {
         #[cfg(not(test))] mempool_txs: Vec<VerifiedUnminedTx>,
         #[cfg(test)] mempool_txs: Vec<(InBlockTxDependenciesDepth, VerifiedUnminedTx)>,
         submit_old: Option<bool>,
-    ) -> Self {
+    ) -> Result<Self, BoxError> {
         // Determine the next block height.
-        let height = chain_info
-            .tip_height
-            .next()
-            .expect("chain tip must be below Height::MAX");
+        let height = chain_info.tip_height.next()?;
+        let target = chain_info
+            .expected_difficulty
+            .to_expanded()
+            .ok_or("invalid difficulty in block template chain info")?;
 
         // Convert transactions into TransactionTemplates.
         #[cfg(not(test))]
@@ -342,45 +343,39 @@ impl BlockTemplateResponse {
                 .collect();
             template.depends.sort_unstable();
             template.depends.dedup();
-            transaction_indices.insert(
-                template.hash.0,
-                u16::try_from(index + 1)
-                    .expect("a 2 MB block has fewer than 65536 valid transactions"),
-            );
+            transaction_indices.insert(template.hash.0, u16::try_from(index + 1)?);
         }
 
         let txs_fee = mempool_txs
             .iter()
             .map(|tx| tx.miner_fee)
-            .sum::<amount::Result<Amount<NonNegative>>>()
-            .expect("mempool tx fees must be non-negative");
+            .sum::<amount::Result<Amount<NonNegative>>>()?;
 
         let parent_nsm_value_balance = nsm_value_balance_for_next_block(net, chain_info);
 
         // Reuse the cached coinbase for this height and fee, and only build (and re-prove, for a
         // shielded address) as a last resort — caching the result so subsequent requests for the
         // same height and fees reuse it.
-        let coinbase_txn = coinbase_cache
-            .get(height, txs_fee, parent_nsm_value_balance)
-            .unwrap_or_else(|| {
-                let coinbase_txn = TransactionTemplate::new_coinbase_with_parent_pools(
-                    net,
-                    height,
-                    miner_params,
-                    txs_fee,
-                    parent_nsm_value_balance,
-                )
-                .expect("valid coinbase tx");
-
-                coinbase_cache.store(
-                    height,
-                    txs_fee,
-                    parent_nsm_value_balance,
-                    coinbase_txn.clone(),
-                );
-
-                coinbase_txn
-            });
+        let coinbase_txn = if let Some(coinbase_txn) =
+            coinbase_cache.get(height, txs_fee, parent_nsm_value_balance)
+        {
+            coinbase_txn
+        } else {
+            let coinbase_txn = TransactionTemplate::new_coinbase_with_parent_pools(
+                net,
+                height,
+                miner_params,
+                txs_fee,
+                parent_nsm_value_balance,
+            )?;
+            coinbase_cache.store(
+                height,
+                txs_fee,
+                parent_nsm_value_balance,
+                coinbase_txn.clone(),
+            );
+            coinbase_txn
+        };
 
         let default_roots = DefaultRoots::from_coinbase(
             net,
@@ -389,12 +384,6 @@ impl BlockTemplateResponse {
             chain_info.chain_history_root,
             &mempool_txs,
         );
-
-        // Convert difficulty
-        let target = chain_info
-            .expected_difficulty
-            .to_expanded()
-            .expect("state always returns a valid difficulty value");
 
         // Convert default values
         let capabilities: Vec<String> = Self::all_capabilities();
@@ -408,7 +397,7 @@ impl BlockTemplateResponse {
             "creating template ... "
         );
 
-        BlockTemplateResponse {
+        Ok(BlockTemplateResponse {
             capabilities,
 
             version: ZCASH_BLOCK_VERSION,
@@ -446,7 +435,7 @@ impl BlockTemplateResponse {
             max_time: chain_info.max_time,
 
             submit_old,
-        }
+        })
     }
 }
 
@@ -485,7 +474,7 @@ pub struct MinerParams {
     /// Address for receiving miner subsidy and tx fees.
     addr: Address,
 
-    /// Optional data to include in the coinbase input script.
+    /// Optional data to include in the legacy coinbase input script or the v7 coinbase bundle.
     data: Option<PushValue>,
 
     /// Optional shielded memo for the miner's coinbase transaction.
@@ -494,7 +483,7 @@ pub struct MinerParams {
     memo: Option<MemoBytes>,
 }
 
-/// Builds the coinbase input data for a block Zebra constructs: the [`ZEBRA_COINBASE_MARKER`],
+/// Builds the coinbase data for a block Zebra constructs: the [`ZEBRA_COINBASE_MARKER`],
 /// followed by the [`ZEBRA_COINBASE_SEPARATOR`] and `extra` when `extra` is non-empty.
 fn coinbase_data(extra: &[u8]) -> Vec<u8> {
     let mut bytes = ZEBRA_COINBASE_MARKER.as_bytes().to_vec();

@@ -1,0 +1,4 @@
+project: zebrad
+kind: Added
+body: Added experimental ZIP 248 transaction support and configurable NU8 test networks when built with `zcash_unstable="nu8"`.
+time: 2026-12-03T04:17:23Z

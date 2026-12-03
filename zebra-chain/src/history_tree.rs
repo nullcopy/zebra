@@ -129,6 +129,17 @@ impl NonEmptyHistoryTree {
                 InnerHistoryTree::IronwoodOnward(tree)
             }
 
+            #[cfg(zcash_unstable = "nu8")]
+            NetworkUpgrade::Nu8 => {
+                let tree = Tree::<IronwoodOnward>::new_from_cache(
+                    network,
+                    network_upgrade,
+                    size,
+                    &peaks,
+                    &Default::default(),
+                )?;
+                InnerHistoryTree::IronwoodOnward(tree)
+            }
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => {
                 let tree = Tree::<IronwoodOnward>::new_from_cache(
@@ -189,6 +200,11 @@ impl NonEmptyHistoryTree {
                 (InnerHistoryTree::IronwoodOnward(tree), entry)
             }
 
+            #[cfg(zcash_unstable = "nu8")]
+            NetworkUpgrade::Nu8 => {
+                let (tree, entry) = Tree::<IronwoodOnward>::new_from_block(network, block, roots)?;
+                (InnerHistoryTree::IronwoodOnward(tree), entry)
+            }
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => {
                 let (tree, entry) = Tree::<IronwoodOnward>::new_from_block(network, block, roots)?;

@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: Added
+body: Added experimental ZIP 248 v7 transaction verification with per-signature shielded digests behind `zcash_unstable="nu8"`.
+time: 2026-12-03T04:17:23Z

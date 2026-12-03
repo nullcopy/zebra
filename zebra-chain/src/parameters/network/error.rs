@@ -137,6 +137,25 @@ pub enum ParametersBuilderError {
     #[non_exhaustive]
     InsufficientCheckpointCoverage,
 
+    /// NU8 blocks must be semantically verified, so a post-activation checkpoint
+    /// cannot cover the historical blocks requiring checkpoint verification.
+    #[cfg(zcash_unstable = "nu8")]
+    #[error("NU8 networks require a checkpoint at or above the mandatory height and before NU8")]
+    #[non_exhaustive]
+    NoMandatoryCheckpointBeforeNu8,
+
+    /// An NU8 network uses a public Testnet checkpoint beyond genesis.
+    #[cfg(zcash_unstable = "nu8")]
+    #[error("configured NU8 networks cannot use public Testnet checkpoints beyond genesis; configure checkpoints for this chain")]
+    #[non_exhaustive]
+    PublicTestnetCheckpointsAtNu8,
+
+    /// The v7 coinbase format cannot represent a nonzero one-time lockbox disbursement.
+    #[cfg(zcash_unstable = "nu8")]
+    #[error("v7 mining cannot encode a nonzero one-time lockbox disbursement at or after NU8; activate NU6.1 before NU8, clear lockbox_disbursements, or configure only zero amounts")]
+    #[non_exhaustive]
+    LockboxDisbursementAtNu8,
+
     #[error("the NSM reissuance height must be at or after the NU7 activation height")]
     #[non_exhaustive]
     NsmReissuanceHeightBeforeNu7,

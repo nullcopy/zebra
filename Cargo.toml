@@ -14,6 +14,7 @@ members = [
         "tower-fallback",
         "zebra-fuzz/fuzz",
 ]
+exclude = ["vendor/zcash_script"]
 
 # Keep fuzz-only features out of ordinary node builds. CI selects the full
 # workspace explicitly, while cargo-fuzz selects its own manifest.
@@ -50,17 +51,18 @@ edition = "2021"
 
 [workspace.dependencies]
 incrementalmerkletree = { version = "0.9", features = ["legacy-api"] }
-orchard = "0.16.0"
+# Experimental ZIP 248 SDK and its matching shielded protocol dependencies.
+orchard = { git = "https://github.com/zcash/orchard", rev = "413c112358751f77439410d5ecd69d665d48e777" }
 # Used to build Orchard/Ironwood bundles in test helpers; must match orchard's version.
 nonempty = "0.11"
-sapling-crypto = "0.9"
-zcash_address = "0.14.0"
-zcash_history = "0.6.0"
-zcash_keys = "0.17.0"
-zcash_primitives = "0.31.1"
-zcash_proofs = "0.31.0"
-zcash_transparent = "0.11.1"
-zcash_protocol = "0.11.0"
+sapling-crypto = { git = "https://github.com/zcash/sapling-crypto", rev = "c870a25ab3323d4c113105f48be959dd7d142995" }
+zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "a1c15b934debb68875ef7ab19a01249836a75eca" }
+zcash_history = { git = "https://github.com/zcash/librustzcash", rev = "a1c15b934debb68875ef7ab19a01249836a75eca" }
+zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "a1c15b934debb68875ef7ab19a01249836a75eca" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "a1c15b934debb68875ef7ab19a01249836a75eca", features = ["sapling", "orchard"] }
+zcash_proofs = { git = "https://github.com/zcash/librustzcash", rev = "a1c15b934debb68875ef7ab19a01249836a75eca" }
+zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "a1c15b934debb68875ef7ab19a01249836a75eca" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "a1c15b934debb68875ef7ab19a01249836a75eca" }
 abscissa_core = "0.7"
 base64 = "0.22.1"
 bech32 = "0.11.0"
@@ -86,7 +88,7 @@ derive-getters = "0.5"
 derive-new = "0.5"
 dirs = "6.0"
 ed25519-zebra = "5.0.0"
-equihash = { version = "0.3.1", features = ["unsafe-verifier"] }
+equihash = { git = "https://github.com/zcash/librustzcash", rev = "a1c15b934debb68875ef7ab19a01249836a75eca", features = ["unsafe-verifier"] }
 futures = "0.3.32"
 futures-core = "0.3.31"
 futures-util = "0.3.31"
@@ -193,6 +195,10 @@ zcash_note_encryption = "0.5.1"
 zcash_script = "0.6.1"
 config = { version = "0.15.14", default-features = false, features = ["toml"] }
 which = "8.0.0"
+
+[patch.crates-io]
+# Use the same ZIP 248-capable interpreter for Zebra and the SDK.
+zcash_script = { path = "vendor/zcash_script" }
 
 [workspace.metadata.release]
 
@@ -360,7 +366,7 @@ zebra-fuzz-targets = { opt-level = 1 }
 # The linter should ignore these expected config flags/values
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(tokio_unstable)', # Used by tokio-console
-    'cfg(zcash_unstable, values("zfuture", "nu6.1"))' # Used in Zebra and librustzcash
+    'cfg(zcash_unstable, values("zfuture", "nu6.1", "nu8"))' # Used in Zebra and librustzcash
 ] }
 
 # High-risk code

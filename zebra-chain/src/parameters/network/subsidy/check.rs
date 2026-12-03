@@ -17,6 +17,9 @@ use super::{
     nsm_fee_contribution, FundingStreamReceiver, ParameterSubsidy, SubsidyError,
 };
 
+#[cfg(zcash_unstable = "nu8")]
+use zcash_primitives::transaction::zip248::BundleType;
+
 /// An error from the block subsidy or miner fee checks on a block's coinbase transaction.
 #[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 #[allow(missing_docs)]
@@ -36,6 +39,24 @@ pub enum CoinbaseTransactionError {
 
     #[error("invalid transparent value balance: {0}")]
     InvalidTransparentValueBalance(AmountError),
+
+    #[cfg(zcash_unstable = "nu8")]
+    #[error("encoded coinbase subsidy {encoded} does not match expected subsidy {expected}")]
+    CoinbaseSubsidyMismatch { encoded: u64, expected: u64 },
+
+    #[cfg(zcash_unstable = "nu8")]
+    #[error(
+        "encoded coinbase lockbox deposit {encoded} does not match expected deposit {expected}"
+    )]
+    CoinbaseLockboxMismatch { encoded: u64, expected: u64 },
+
+    #[cfg(zcash_unstable = "nu8")]
+    #[error("encoded coinbase gross fee delta {encoded} does not match block fees {expected}")]
+    CoinbaseFeeMismatch { encoded: i64, expected: i64 },
+
+    #[cfg(zcash_unstable = "nu8")]
+    #[error("encoded coinbase delta {encoded} does not match expected delta {expected}")]
+    CoinbaseDeltaMismatch { encoded: i64, expected: i64 },
 }
 
 impl From<AmountError> for CoinbaseTransactionError {
@@ -213,6 +234,49 @@ pub fn miner_fees_are_valid(
     expected_deferred_pool_balance_change: DeferredPoolBalanceChange,
     network: &Network,
 ) -> Result<(), CoinbaseTransactionError> {
+    let nsm_contribution = nsm_fee_contribution(height, network, block_miner_fees);
+
+    #[cfg(zcash_unstable = "nu8")]
+    if let Some(coinbase) = coinbase_tx.coinbase_bundle() {
+        let encoded = u64::from(coinbase.block_subsidy());
+        let expected = u64::from(expected_block_subsidy);
+        if encoded != expected {
+            return Err(CoinbaseTransactionError::CoinbaseSubsidyMismatch { encoded, expected });
+        }
+
+        // ZIP 248 commits to the deposit, not the net balance change after a
+        // separate lockbox disbursement.
+        let expected_lockbox_deposit = (expected_deferred_pool_balance_change.value()
+            + network
+                .lockbox_disbursement_total_amount(height)
+                .constrain::<NegativeAllowed>()?)?
+        .constrain::<NonNegative>()?;
+        let encoded = u64::from(coinbase.lockbox_value());
+        let expected = u64::from(expected_lockbox_deposit);
+        if encoded != expected {
+            return Err(CoinbaseTransactionError::CoinbaseLockboxMismatch { encoded, expected });
+        }
+
+        let deltas = coinbase_tx.value_pool_deltas();
+        let encoded = deltas.zec_value(BundleType::FEE).map_or(0, i64::from);
+        let expected = block_miner_fees.zatoshis();
+        if encoded != expected {
+            return Err(CoinbaseTransactionError::CoinbaseFeeMismatch { encoded, expected });
+        }
+
+        // The block's gross fee sum includes all transaction formats. Apply
+        // ZIP 235 just once, to that sum, and don't constrain the result to be positive.
+        let expected = expected_block_subsidy.zatoshis()
+            - expected_lockbox_deposit.zatoshis()
+            - nsm_contribution.zatoshis();
+        let encoded = deltas.coinbase_value().map_or(0, i64::from);
+        if encoded != expected {
+            return Err(CoinbaseTransactionError::CoinbaseDeltaMismatch { encoded, expected });
+        }
+    }
+
+    // ZIP 248 still uses the block's coinbase total-output rule. Unlike the
+    // encoded deposit, that rule includes any historical lockbox disbursement.
     let transparent_value_balance = coinbase_tx
         .outputs()
         .iter()
@@ -254,9 +318,8 @@ pub fn miner_fees_are_valid(
     // where `MinerFees(height) := TransactionFees(height) - NSMFeeContribution(height)`.
     //
     // https://github.com/zcash/zips/pull/1363
-    let claimable_miner_fees = (block_miner_fees
-        - nsm_fee_contribution(height, network, block_miner_fees))
-    .map_err(|_| SubsidyError::Overflow)?;
+    let claimable_miner_fees =
+        (block_miner_fees - nsm_contribution).map_err(|_| SubsidyError::Overflow)?;
 
     let total_input_value =
         (expected_block_subsidy + claimable_miner_fees).map_err(|_| SubsidyError::Overflow)?;

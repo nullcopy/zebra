@@ -200,12 +200,33 @@ owners' current releases and the version line at the top is updated.
 | Method                                                                          | Owner                                 | Status   | Notes                                                                                                                                                                                |
 | ------------------------------------------------------------------------------- | ------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | [`createrawtransaction`](https://zcash.github.io/rpc/createrawtransaction.html) | Zallet                                | Replaced | Use Zallet's PCZT methods (`pczt_create`, `pczt_prove`, `pczt_sign`, `pczt_extract`) instead. [#8952]                                                                                |
-| [`decoderawtransaction`](https://zcash.github.io/rpc/decoderawtransaction.html) | [Zallet][zallet-decoderawtransaction] | Done     | Not implemented in Zebra. [#8645]                                                                                                                                                    |
+| [`decoderawtransaction`](https://zcash.github.io/rpc/decoderawtransaction.html) | [Zallet][zallet-decoderawtransaction] | Done     | Zebra also exposes this method in experimental NU8 builds; see [ZIP 248 fields](#zip-248-fields). |
 | [`decodescript`](https://zcash.github.io/rpc/decodescript.html)                 | [Zallet][zallet-decodescript]         | Done     |                                                                                                                                                                                      |
 | [`fundrawtransaction`](https://zcash.github.io/rpc/fundrawtransaction.html)     | Zallet                                | Replaced | Use Zallet's PCZT methods instead.                                                                                                                                                   |
 | [`getrawtransaction`](https://zcash.github.io/rpc/getrawtransaction.html)       | Zebra                                 | Partial  | `vout` omits `valueSat`, and the `-spentindex` fields (`spentTxId`, `spentIndex`, `spentHeight`) are absent. P2PK outputs have an empty `addresses` list ([#9671]). Adds `ironwood`. |
 | [`sendrawtransaction`](https://zcash.github.io/rpc/sendrawtransaction.html)     | Zebra                                 | Partial  | `allowhighfees` is accepted and ignored.                                                                                                                                             |
 | [`signrawtransaction`](https://zcash.github.io/rpc/signrawtransaction.html)     | Zallet                                | Replaced | Use Zallet's PCZT methods instead.                                                                                                                                                   |
+
+#### ZIP 248 fields
+
+In an experimental NU8 build, `decoderawtransaction`, verbose `getrawtransaction`, and
+`getblock` with full transaction objects report these fields for version 7 transactions:
+
+- `consensusBranchId`: the transaction's encoded branch ID, displayed as hex.
+- `valuePoolDeltas`: the nonzero entries of the wire map, in bundle-type order. Each entry
+  has numeric `bundleType` and `bundleVariant` fields and a signed `valueZat` in zatoshis.
+  The fee delta is negative when a transaction pays a fee, and positive when a coinbase
+  collects the block's gross fees. An omitted delta entry means zero.
+- `coinbase`: present only for a v7 coinbase, which has an empty `vin`. It includes
+  `blockHeight`, `blockSubsidyZat`, `lockboxValueZat`, hex `coinbaseData`, and
+  `minerSignals` (`signalCode` and `levelOfSupport`). `pollDigest` is hex and only present
+  when there are signals.
+- `orchard` and `ironwood` are present only when the corresponding bundle is present.
+  Their `flags` also report `enableCrossAddress`.
+
+The conventional `locktime` field is zero if there is no encoded lock time. Pre-v7
+transaction objects do not gain these fields. Decoding does not establish that a
+transaction can be mined; `sendrawtransaction` still requires mempool verification.
 
 ### Util
 

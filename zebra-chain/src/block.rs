@@ -78,14 +78,7 @@ impl Block {
     pub fn coinbase_height(&self) -> Option<Height> {
         self.transactions
             .first()
-            .and_then(|tx| {
-                let inputs = tx.inputs();
-                inputs.into_iter().next()
-            })
-            .and_then(|input| match input {
-                transparent::Input::Coinbase { height, .. } => Some(height),
-                _ => None,
-            })
+            .and_then(|tx| tx.coinbase_height())
     }
 
     /// Compute the hash of this block.
@@ -315,10 +308,9 @@ impl Block {
         // second pass would double the work on the state's block commit path.
         //
         // The fees are only accumulated once NU7 is active, so that this stays byte-for-byte the
-        // same calculation as before NU7 everywhere else. A transaction's fee is its remaining
-        // value, which is only guaranteed to be non-negative for semantically verified
-        // transactions, and this method is also called on blocks that have not been through the
-        // transaction verifier.
+        // same calculation as before NU7 everywhere else. Legacy transactions' fees are their
+        // remaining value, which is only guaranteed to be non-negative for semantically verified
+        // transactions. V7 fees are explicit and checked against the UTXOs on this chain.
         let height = self.coinbase_height();
         let needs_fees =
             height.is_some_and(|height| subsidy::nsm_value_balance_is_tracked(height, network));
@@ -334,12 +326,15 @@ impl Block {
                 // The coinbase transaction consumes the fees rather than paying them, so it is
                 // excluded from the total, exactly as in the block verifier's miner fee sum.
                 let fees = if needs_fees && !tx.is_coinbase() {
-                    let fee = value_balance
-                        .remaining_transaction_value()
-                        .map_err(ValueBalanceError::Total)?;
+                    let fee = value_balance.transaction_fee(tx)?;
 
                     (fees + fee).map_err(ValueBalanceError::Total)?
                 } else {
+                    #[cfg(zcash_unstable = "nu8")]
+                    if tx.version() == 7 {
+                        value_balance.check_v7_transparent_delta(tx)?;
+                    }
+
                     fees
                 };
 
@@ -388,10 +383,8 @@ impl Block {
             .iter()
             .filter(|tx| !tx.is_coinbase())
             .try_fold(Amount::zero(), |fees, tx| {
-                let fee = tx
-                    .value_balance(utxos)?
-                    .remaining_transaction_value()
-                    .map_err(ValueBalanceError::Total)?;
+                let value_balance = tx.value_balance(utxos)?;
+                let fee = value_balance.transaction_fee(tx)?;
 
                 (fees + fee).map_err(ValueBalanceError::Total)
             })

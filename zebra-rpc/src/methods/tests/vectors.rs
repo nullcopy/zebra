@@ -59,6 +59,97 @@ use super::super::*;
 use config::mining;
 use types::long_poll::LONG_POLL_ID_LENGTH;
 
+#[test]
+fn decoderawtransaction_openrpc_matches_build() {
+    let method = METHODS.get("decoderawtransaction");
+    assert_eq!(method.is_some(), cfg!(zcash_unstable = "nu8"));
+    if let Some(method) = method {
+        let declaration = method.generate(
+            &mut openrpsee::openrpc::Generator::new(),
+            "decoderawtransaction",
+        );
+        let json = serde_json::to_value(declaration).unwrap();
+        assert_eq!(json["name"], "decoderawtransaction");
+        assert_eq!(json["params"][0]["name"], "hexstring");
+        assert_eq!(json["params"][0]["required"], true);
+    }
+}
+
+#[cfg(zcash_unstable = "nu8")]
+#[tokio::test]
+async fn decoderawtransaction_rejects_invalid_hex_and_trailing_bytes() {
+    use zcash_protocol::{consensus::BlockHeight, value::Zatoshis};
+    use zebra_chain::transaction::CoinbaseBundle;
+
+    let bundle = CoinbaseBundle::from_parts(
+        BlockHeight::from_u32(8),
+        Zatoshis::from_u64(1).unwrap(),
+        Zatoshis::ZERO,
+        vec![0xaa],
+        vec![],
+        None,
+    )
+    .unwrap();
+    let tx = Transaction::test_v7_coinbase(
+        bundle,
+        vec![transparent::Output::new(
+            Amount::try_from(1).unwrap(),
+            transparent::Script::new(&[0x51]),
+        )],
+        Amount::zero(),
+    );
+    let hex = hex::encode(tx.zcash_serialize_to_vec().unwrap());
+    let rpc = Nu8RpcImpl::new(Network::new_regtest(Default::default())).into_rpc();
+    assert!(rpc
+        .method_names()
+        .any(|name| name == "decoderawtransaction"));
+
+    for (params, expected_error) in [
+        (serde_json::json!([&hex]), None),
+        (serde_json::json!({ "hexstring": &hex }), None),
+        (serde_json::json!(["zz"]), Some("Invalid character")),
+        (
+            serde_json::json!([format!("{hex}00")]),
+            Some("Trailing bytes after transaction"),
+        ),
+    ] {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "decoderawtransaction", "params": params
+        });
+        let (response, _) = rpc.raw_json_request(&request.to_string(), 1).await.unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        if let Some(expected_error) = expected_error {
+            let error = &response["error"];
+            assert_eq!(
+                error["code"],
+                i32::from(server::error::LegacyCode::Deserialization)
+            );
+            assert!(error["message"].as_str().unwrap().contains(expected_error));
+        } else {
+            let decoded = &response["result"];
+            assert_eq!(decoded["hex"], hex);
+            assert_eq!(decoded["vin"], serde_json::json!([]));
+            assert_eq!(decoded["coinbase"]["blockHeight"], 8);
+            assert_eq!(decoded["coinbase"]["coinbaseData"], "aa");
+            assert!(decoded["valuePoolDeltas"].is_array());
+        }
+    }
+}
+
+#[cfg(zcash_unstable = "nu8")]
+#[tokio::test]
+async fn decoderawtransaction_rejects_work_when_at_capacity() {
+    let rpc = Nu8RpcImpl::new(Mainnet);
+    let permits = u32::try_from(rpc.decode_permits.available_permits()).unwrap();
+    let _permits = rpc
+        .decode_permits
+        .clone()
+        .try_acquire_many_owned(permits)
+        .unwrap();
+    let error = rpc.decode_raw_transaction(String::new()).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ServerIsBusy.code());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_getinfo() {
     let _init_guard = zebra_test::init();
@@ -3279,7 +3370,7 @@ async fn rpc_nsm_subsidy_and_same_height_templates_follow_parent_reserve() {
                 std::iter::empty(),
             )
             .generate_id();
-            let _ = types::get_block_template::zip317::select_mempool_transactions(
+            types::get_block_template::zip317::select_mempool_transactions(
                 &network,
                 height,
                 &miner,
@@ -3287,7 +3378,8 @@ async fn rpc_nsm_subsidy_and_same_height_templates_follow_parent_reserve() {
                 Default::default(),
                 Some(&cache),
                 Some(pools.nsm_amount()),
-            );
+            )
+            .unwrap();
             let make_template = |fees: i64| {
                 let mut transaction = Mainnet
                     .unmined_transactions_in_blocks(..)
@@ -3303,6 +3395,7 @@ async fn rpc_nsm_subsidy_and_same_height_templates_follow_parent_reserve() {
                     vec![(0, transaction)],
                     None,
                 )
+                .unwrap()
             };
             // Three and four zatoshis have the same miner share. Returning to three exercises
             // a cached response without confusing the gross fee with the coinbase payout.
@@ -4314,6 +4407,7 @@ async fn getblocktemplate_long_poll_expires_once() {
                 vec![],
                 None,
             )
+            .unwrap()
         };
         let template = make_template(&chain_info);
         if cached {
@@ -6323,6 +6417,7 @@ fn template_extending(net: &Network, tip_height: Height, tip_hash: Hash) -> Bloc
         vec![],
         None,
     )
+    .unwrap()
 }
 
 /// A contended address book must not prevent other RPC runtime tasks from progressing.

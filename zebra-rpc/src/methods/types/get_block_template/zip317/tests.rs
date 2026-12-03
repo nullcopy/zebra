@@ -19,6 +19,32 @@ use crate::methods::types::{get_block_template::MinerParams, transaction::Transa
 use super::{max_transaction_count_size, select_mempool_transactions};
 
 #[test]
+fn propagates_a_malformed_sizing_coinbase() {
+    use zebra_chain::serialization::SerializationError;
+
+    let network = Network::Mainnet;
+    let height = Height(1_000_000);
+    let miner = MinerParams::from(Address::from(TransparentAddress::PublicKeyHash([0x7e; 20])));
+    let mut coinbase = TransactionTemplate::new_coinbase(&network, height, &miner, Amount::zero())
+        .expect("valid sizing coinbase");
+    coinbase.data = Vec::new().into();
+
+    let cache = super::CoinbaseCache::default();
+    cache.store(height, Amount::zero(), None, coinbase);
+    let error = select_mempool_transactions(
+        &network,
+        height,
+        &miner,
+        vec![],
+        TransactionDependencies::default(),
+        Some(&cache),
+        None,
+    )
+    .unwrap_err();
+    assert!(error.is::<SerializationError>());
+}
+
+#[test]
 fn excludes_tx_with_unselected_dependencies() {
     let network = Network::Mainnet;
     let mut mempool_tx_deps = TransactionDependencies::default();
@@ -42,7 +68,8 @@ fn excludes_tx_with_unselected_dependencies() {
             mempool_tx_deps,
             None,
             None,
-        ),
+        )
+        .unwrap(),
         vec![],
         "should not select any transactions when dependencies are unavailable"
     );
@@ -83,7 +110,8 @@ fn includes_tx_with_selected_dependencies() {
         mempool_tx_deps.clone(),
         None,
         None,
-    );
+    )
+    .unwrap();
 
     assert_eq!(
         selected_txs.len(),
@@ -153,6 +181,7 @@ fn reserves_space_for_block_header_and_transaction_count() {
             None,
             None,
         )
+        .unwrap()
         .len(),
         1,
         "should select a transaction exactly filling the safe block budget"
@@ -169,7 +198,8 @@ fn reserves_space_for_block_header_and_transaction_count() {
             TransactionDependencies::default(),
             None,
             None,
-        ),
+        )
+        .unwrap(),
         vec![],
         "should not select a transaction one byte over the safe block budget"
     );
@@ -268,7 +298,8 @@ fn reserves_shielded_budget_for_sapling_coinbase() {
         TransactionDependencies::default(),
         Some(&cache),
         Some(Amount::zero()),
-    );
+    )
+    .unwrap();
     assert_eq!(
         selected.len(),
         (330 - coinbase_counts.shielded_cost()) / 4,

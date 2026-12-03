@@ -18,12 +18,14 @@ use tower_fallback::Fallback;
 use sapling_crypto::{bundle::Authorized, BatchValidator, Bundle};
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::value::ZatBalance;
+#[cfg(zcash_unstable = "nu8")]
+use zebra_chain::transaction::WtxId;
 use zebra_chain::transaction::{SigHash, UnminedTxId};
 
 use crate::{error::TransactionError, BoxError};
 
 use super::{
-    cache::{CacheKey, Cached, CachedItem, ShieldedPool, CACHE_CAPACITY},
+    cache::{CacheKey, Cached, CachedItem, ShieldedPool, ShieldedSighashes, CACHE_CAPACITY},
     FALLBACK_PERMITS,
 };
 
@@ -54,8 +56,8 @@ pub fn prover() -> &'static LocalTxProver {
 pub struct Item {
     /// The bundle containing the Sapling shielded data to verify.
     bundle: Bundle<Authorized, ZatBalance>,
-    /// The sighash of the transaction that contains the Sapling shielded data.
-    sighash: SigHash,
+    /// The messages signed by the bundle's spend and binding signatures.
+    sighashes: ShieldedSighashes,
     /// The key this item's successful verification is remembered under.
     cache_key: CacheKey,
 }
@@ -72,11 +74,44 @@ impl Item {
         sighash: SigHash,
         tx_id: UnminedTxId,
     ) -> Self {
+        let sighashes = ShieldedSighashes::Shared(sighash);
         Self {
             bundle,
-            sighash,
-            cache_key: CacheKey::new(tx_id, sighash.0, ShieldedPool::Sapling),
+            cache_key: sighashes.cache_key(tx_id, ShieldedPool::Sapling),
+            sighashes,
         }
+    }
+
+    /// Creates an item with the ordered spend digests and binding digest of a v7 bundle.
+    ///
+    /// `wtx_id` must identify the transaction that contains `bundle`.
+    #[cfg(zcash_unstable = "nu8")]
+    pub(crate) fn new_v7(
+        bundle: Bundle<Authorized, ZatBalance>,
+        indexed: Vec<[u8; 32]>,
+        binding: SigHash,
+        wtx_id: WtxId,
+    ) -> Self {
+        let sighashes = ShieldedSighashes::v7(indexed, binding);
+        Self {
+            bundle,
+            cache_key: sighashes.cache_key(UnminedTxId::Witnessed(wtx_id), ShieldedPool::Sapling),
+            sighashes,
+        }
+    }
+
+    /// Queues exactly the same signature contexts in the batch and the single-item fallback.
+    fn queue(self, batch: &mut BatchValidator) -> Result<(), TransactionError> {
+        let valid = match self.sighashes {
+            ShieldedSighashes::Shared(sighash) => batch.check_bundle(self.bundle, sighash.0),
+            #[cfg(zcash_unstable = "nu8")]
+            ShieldedSighashes::V7 { indexed, binding } => {
+                batch.check_bundle_with_sighashes(self.bundle, &indexed, binding.0)
+            }
+        };
+        valid
+            .then_some(())
+            .ok_or(TransactionError::SaplingVerificationFailed)
     }
 }
 
@@ -85,9 +120,9 @@ impl CachedItem for Item {
     ///
     /// The transaction ID commits to the bundle, in both of the forms it takes. A v5 or v6
     /// transaction's [`WtxId`](zebra_chain::transaction::WtxId) pairs a txid over the effecting
-    /// data with a ZIP 244 authorizing-data digest over the proofs and signatures; a v4
+    /// data with an authorizing-data digest over the proofs and signatures; a v4
     /// transaction's legacy ID is the hash of its whole serialization, which contains the same
-    /// authorizing data. So unlike Orchard, which only exists in v5 and v6 transactions, Sapling
+    /// authorizing data. So unlike Orchard, which only exists in v5 and later transactions, Sapling
     /// caches v4 bundles too.
     ///
     /// The sighash is keyed separately because it is not always a function of the transaction
@@ -96,6 +131,8 @@ impl CachedItem for Item {
     /// computed with no input index, so ZIP 143 and ZIP 243 leave the spent output out — but it
     /// does commit to the consensus branch id of the block, which the transaction ID of a v4
     /// transaction does not carry.
+    /// For v7, the key commits to the binding digest and the exact ordered spend digests, each
+    /// of which commits to the supplied previous outputs.
     ///
     /// The verifying keys are absent on purpose: Sapling has one spend and one output verifying
     /// key for all of history, so unlike Orchard it has no circuit eras to keep apart, and every
@@ -165,11 +202,7 @@ impl Service<BatchControl<Item>> for Verifier {
             BatchControl::Item(item) => {
                 let mut rx = self.tx.subscribe();
 
-                let bundle_check = self
-                    .batch
-                    .check_bundle(item.bundle, item.sighash.into())
-                    .then_some(())
-                    .ok_or(TransactionError::SaplingVerificationFailed);
+                let bundle_check = item.queue(&mut self.batch);
 
                 async move {
                     bundle_check.map_err(BoxError::from)?;
@@ -239,11 +272,7 @@ pub fn verify_single(
         // without a permit, even after the bundle fails `check_bundle()`.
         let mut batch = BatchValidator::default();
 
-        let check = batch
-            .check_bundle(item.bundle, item.sighash.into())
-            .then_some(())
-            .ok_or(TransactionError::SaplingVerificationFailed);
-        check.map_err(BoxError::from)?;
+        item.queue(&mut batch)?;
 
         // Security: see `FALLBACK_PERMITS`.
         let permit = FALLBACK_PERMITS.acquire().await?;

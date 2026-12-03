@@ -36,6 +36,47 @@ use zebra_test::{
 
 use super::super::*;
 
+#[test]
+fn legacy_coinbase_metadata() {
+    let genesis =
+        Block::zcash_deserialize(zebra_test::vectors::BLOCK_MAINNET_GENESIS_BYTES.as_slice())
+            .unwrap();
+    let tx = &genesis.transactions[0];
+    assert_eq!(tx.coinbase_height(), Some(Height::MIN));
+    assert_eq!(
+        tx.coinbase_data(),
+        Some(crate::transparent::serialize::GENESIS_COINBASE_SCRIPT_SIG.as_slice()),
+    );
+    assert_eq!(tx.auth_digest(), None);
+
+    let data = vec![0x11, 0x22];
+    let tx = Transaction::test_v5(
+        NetworkUpgrade::Nu5,
+        vec![transparent::Input::Coinbase {
+            height: Height(100),
+            data: data.clone(),
+            sequence: u32::MAX,
+        }],
+        vec![],
+        LockTime::unlocked(),
+        Height(100),
+    );
+    let bytes = tx.zcash_serialize_to_vec().unwrap();
+    let tx = Transaction::zcash_deserialize(bytes.as_slice()).unwrap();
+    assert_eq!(tx.coinbase_height(), Some(Height(100)));
+    assert_eq!(tx.coinbase_data(), Some(data.as_slice()));
+    assert!(tx.auth_digest().is_some());
+}
+
+#[cfg(not(zcash_unstable = "nu8"))]
+#[test]
+fn v7_is_disabled_without_nu8() {
+    // A complete empty V7 transaction header and map encoding.
+    let bytes = hex::decode("07000080385f756efbffffff00000000000000").unwrap();
+    let err = Transaction::zcash_deserialize(bytes.as_slice()).unwrap_err();
+    assert!(err.to_string().contains("Unknown transaction format"));
+}
+
 lazy_static! {
     pub static ref EMPTY_V5_TX: Transaction = Transaction::test_v5(
         NetworkUpgrade::Nu5,

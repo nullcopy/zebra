@@ -189,6 +189,23 @@ pub enum TransactionError {
     #[error("could not calculate the transaction fee")]
     IncorrectFee,
 
+    #[cfg(zcash_unstable = "nu8")]
+    #[error("invalid ZIP 248 transaction: {0}")]
+    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
+    InvalidV7Transaction(zcash_primitives::transaction::V7ConsensusError),
+
+    #[cfg(zcash_unstable = "nu8")]
+    #[error("invalid ZIP 248 transaction value balance: {0}")]
+    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
+    InvalidV7ValueBalance(zebra_chain::value_balance::ValueBalanceError),
+
+    #[cfg(zcash_unstable = "nu8")]
+    #[error("encoded coinbase height {encoded} does not match block height {block_height:?}")]
+    CoinbaseBlockHeight {
+        encoded: u32,
+        block_height: block::Height,
+    },
+
     #[error("transparent double-spend: {_0:?} is spent twice")]
     DuplicateTransparentSpend(transparent::OutPoint),
 
@@ -416,6 +433,8 @@ impl TransactionError {
 
         // TODO: Adjust these values based on zcashd (#9258).
         match self {
+            #[cfg(zcash_unstable = "nu8")]
+            InvalidV7Transaction(_) | InvalidV7ValueBalance(_) | CoinbaseBlockHeight { .. } => 100,
             ImmatureTransparentCoinbaseSpend { .. }
             | UnshieldedTransparentCoinbaseSpend { .. }
             | CoinbasePosition

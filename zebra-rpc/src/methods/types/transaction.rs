@@ -11,6 +11,8 @@ use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use zcash_script::script::Asm;
 
 use zcash_keys::address::Address;
+#[cfg(zcash_unstable = "nu8")]
+use zcash_primitives::transaction::{builder::V7CoinbaseConfig, zip248::CoinbaseBundle, TxVersion};
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder},
     fees::fixed::FeeRule,
@@ -34,6 +36,9 @@ use zebra_chain::{
 };
 use zebra_consensus::error::TransactionError;
 use zebra_script::Sigops;
+
+#[cfg(zcash_unstable = "nu8")]
+use zebra_chain::parameters::subsidy::FundingStreamReceiver;
 
 use super::zec::Zec;
 use super::{super::opthex, get_block_template::MinerParams};
@@ -76,6 +81,13 @@ where
     #[getter(copy)]
     pub(crate) fee: Amount<FeeConstraint>,
 
+    /// The gross transaction fees collected by a v7 coinbase, in zatoshis.
+    #[cfg(zcash_unstable = "nu8")]
+    #[new(default)]
+    #[serde(rename = "grossFeeZat", skip_serializing_if = "Option::is_none")]
+    #[getter(copy)]
+    pub(crate) gross_fee_zat: Option<Amount<NonNegative>>,
+
     /// The number of transparent signature operations in this transaction.
     pub(crate) sigops: u32,
 
@@ -106,6 +118,8 @@ impl From<&VerifiedUnminedTx> for TransactionTemplate<NonNegative> {
             depends: Vec::new(),
 
             fee: tx.miner_fee,
+            #[cfg(zcash_unstable = "nu8")]
+            gross_fee_zat: None,
 
             // Report the full block-level sigop count (legacy + P2SH) so the template `sigops`
             // field matches what the block verifier charges against `MAX_BLOCK_SIGOPS`.
@@ -150,6 +164,9 @@ impl TransactionTemplate<NegativeOrZero> {
         txs_fee: Amount<NonNegative>,
         parent_nsm_value_balance: Option<Amount<NonNegative>>,
     ) -> Result<Self, TransactionError> {
+        #[cfg(zcash_unstable = "nu8")]
+        let use_v7 = NetworkUpgrade::current(net, height) >= NetworkUpgrade::Nu8;
+
         let block_subsidy = match parent_nsm_value_balance {
             Some(parent_nsm_value_balance) => {
                 zebra_chain::parameters::subsidy::block_subsidy_with_parent_nsm_value_balance(
@@ -165,20 +182,51 @@ impl TransactionTemplate<NegativeOrZero> {
         let miner_reward = miner_subsidy(height, net, block_subsidy)? + miner_fees;
         let miner_reward = Zatoshis::try_from(miner_reward?)?;
 
-        let mut builder = Builder::new(
-            net,
-            BlockHeight::from(height),
-            BuildConfig::Coinbase {
-                miner_data: miner_params.data().clone(),
-            },
-        );
+        let funding_stream_values = funding_stream_values(height, net, block_subsidy)?;
+        let lockbox_disbursements = net.lockbox_disbursements(height);
+        let build_config = BuildConfig::Coinbase {
+            miner_data: miner_params.data().clone(),
+        };
+        #[cfg(zcash_unstable = "nu8")]
+        let build_config = if use_v7 {
+            if lockbox_disbursements
+                .iter()
+                .any(|(_, amount)| !amount.is_zero())
+            {
+                return Err(TransactionError::CoinbaseConstruction(
+                    "ZIP 248 cannot encode a one-time lockbox disbursement at NU8".to_string(),
+                ));
+            }
+            let lockbox_value = funding_stream_values
+                .get(&FundingStreamReceiver::Deferred)
+                .copied()
+                .unwrap_or_default();
+            let bundle = CoinbaseBundle::from_parts(
+                BlockHeight::from(height),
+                block_subsidy.try_into()?,
+                lockbox_value.try_into()?,
+                miner_params
+                    .data()
+                    .as_ref()
+                    .map_or_else(Vec::new, |push| push.value()),
+                Vec::new(),
+                None,
+            )
+            .ok_or_else(|| {
+                TransactionError::CoinbaseConstruction("Invalid v7 coinbase metadata".to_string())
+            })?;
+            BuildConfig::V7Coinbase(V7CoinbaseConfig::new(bundle, txs_fee.try_into()?))
+        } else {
+            build_config
+        };
+
+        let mut builder = Builder::new(net, BlockHeight::from(height), build_config);
 
         let default_memo = MemoBytes::empty();
         let memo = miner_params.memo().unwrap_or(&default_memo);
 
-        // ZIP-233 was dropped from the v6 transaction format, so no burn amount is set here. The
-        // fees ZIP 235 removes from circulation are left out of the miner reward above, and need
-        // no transaction field.
+        // ZIP 235 is independent of ZIP 233. The reward above excludes the NSM contribution;
+        // the v7 builder also accounts for it in the coinbase delta.
 
         macro_rules! trace_err {
             ($res:expr, $type:expr) => {
@@ -253,12 +301,12 @@ impl TransactionTemplate<NegativeOrZero> {
             "Could not construct output with miner reward".to_string(),
         ))?;
 
-        let mut funding_streams = funding_stream_values(height, net, block_subsidy)?
+        let mut funding_streams = funding_stream_values
             .into_iter()
             .filter_map(|(receiver, amount)| {
                 Some((*funding_stream_address(height, net, receiver)?, amount))
             })
-            .chain(net.lockbox_disbursements(height))
+            .chain(lockbox_disbursements)
             .filter_map(|(addr, amount)| {
                 Some((Zatoshis::try_from(amount).ok()?, addr.try_into().ok()?))
             })
@@ -288,9 +336,15 @@ impl TransactionTemplate<NegativeOrZero> {
         Ok(Self {
             data: data.into(),
             hash: tx.txid().as_ref().into(),
-            auth_digest: tx.auth_commitment().as_ref().try_into()?,
+            auth_digest: tx
+                .auth_commitment(&())
+                .map_err(|err| TransactionError::CoinbaseConstruction(err.to_string()))?
+                .as_ref()
+                .try_into()?,
             depends: Vec::new(),
             fee: (-miner_fees).constrain()?,
+            #[cfg(zcash_unstable = "nu8")]
+            gross_fee_zat: use_v7.then_some(txs_fee),
             sigops: tx.sigops(),
             required: true,
         })
@@ -324,7 +378,7 @@ pub struct TransactionObject {
 
     /// The transaction fee in ZEC, only present at `getblock` verbosity 3.
     ///
-    /// Omitted for the coinbase transaction and when a spent output cannot be found.
+    /// Omitted for the coinbase transaction, and for pre-v7 transactions with missing prevouts.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[getter(copy)]
     pub(crate) fee: Option<f64>,
@@ -465,6 +519,95 @@ pub struct TransactionObject {
     #[serde(rename = "blocktime", skip_serializing_if = "Option::is_none")]
     #[getter(copy)]
     pub(crate) block_time: Option<i64>,
+
+    /// The v7 value-pool delta map in wire order, including any nonzero fee delta.
+    #[cfg(zcash_unstable = "nu8")]
+    #[new(default)]
+    #[serde(rename = "valuePoolDeltas", skip_serializing_if = "Option::is_none")]
+    pub(crate) value_pool_deltas: Option<Vec<ValuePoolDelta>>,
+
+    /// The v7 coinbase bundle, separate from transparent inputs.
+    #[cfg(zcash_unstable = "nu8")]
+    #[new(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) coinbase: Option<CoinbaseMetadata>,
+
+    /// The consensus branch ID encoded in a v7 transaction.
+    #[cfg(zcash_unstable = "nu8")]
+    #[new(default)]
+    #[serde(
+        rename = "consensusBranchId",
+        with = "opthex",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub(crate) consensus_branch_id: Option<[u8; 4]>,
+}
+
+/// One nonzero entry of the ZIP 248 value-pool delta map.
+#[cfg(zcash_unstable = "nu8")]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValuePoolDelta {
+    /// Numeric bundle type.
+    pub bundle_type: u64,
+    /// Numeric bundle variant.
+    pub bundle_variant: u64,
+    /// Signed value from the wire, denominated in zatoshis.
+    pub value_zat: i64,
+}
+
+/// The effecting data of a ZIP 248 coinbase bundle.
+#[cfg(zcash_unstable = "nu8")]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoinbaseMetadata {
+    /// Height encoded in the coinbase bundle.
+    pub block_height: u32,
+    /// Contextual block subsidy before the lockbox deposit, in zatoshis.
+    pub block_subsidy_zat: u64,
+    /// Subsidy deposited into the lockbox, in zatoshis.
+    pub lockbox_value_zat: u64,
+    /// Miner-chosen bytes, encoded as hex.
+    #[serde(with = "hex")]
+    pub coinbase_data: Vec<u8>,
+    /// Signals in ascending code order, possibly empty.
+    pub miner_signals: Vec<MinerSignal>,
+    /// Hex-encoded poll digest in wire order, only present when there are signals.
+    #[serde(with = "opthex", skip_serializing_if = "Option::is_none", default)]
+    pub poll_digest: Option<[u8; 16]>,
+}
+
+#[cfg(zcash_unstable = "nu8")]
+impl From<&CoinbaseBundle> for CoinbaseMetadata {
+    fn from(bundle: &CoinbaseBundle) -> Self {
+        Self {
+            block_height: bundle.block_height().into(),
+            block_subsidy_zat: bundle.block_subsidy().into(),
+            lockbox_value_zat: bundle.lockbox_value().into(),
+            coinbase_data: bundle.coinbase_data().to_vec(),
+            miner_signals: bundle
+                .miner_signals()
+                .iter()
+                .map(|signal| MinerSignal {
+                    signal_code: signal.signal_code().to_u8(),
+                    level_of_support: signal.level_of_support().to_u8(),
+                })
+                .collect(),
+            poll_digest: bundle.poll_digest().map(|digest| digest.to_bytes()),
+        }
+    }
+}
+
+/// One miner signal in the ZIP 248 coinbase bundle.
+#[cfg(zcash_unstable = "nu8")]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MinerSignal {
+    /// Code identifying the signal.
+    pub signal_code: u8,
+    /// The miner's declared level of support.
+    pub level_of_support: u8,
 }
 
 /// The transparent input of a transaction.
@@ -795,6 +938,12 @@ pub struct OrchardFlags {
     /// Whether Orchard spends are enabled.
     #[serde(rename = "enableSpends")]
     enable_spends: bool,
+    /// Whether an action's spent and output notes may use different expanded receivers.
+    #[cfg(zcash_unstable = "nu8")]
+    #[new(default)]
+    #[serde(rename = "enableCrossAddress", skip_serializing_if = "Option::is_none")]
+    #[getter(copy)]
+    enable_cross_address: Option<bool>,
 }
 
 /// The Orchard action of a transaction.
@@ -840,6 +989,7 @@ pub struct OrchardAction {
 fn orchard_shaped_object(
     bundle: Option<&::orchard::Bundle<::orchard::bundle::Authorized, ZatBalance>>,
     value_balance: Amount<NegativeAllowed>,
+    #[cfg(zcash_unstable = "nu8")] is_v7: bool,
 ) -> Orchard {
     let actions = bundle
         .into_iter()
@@ -862,7 +1012,12 @@ fn orchard_shaped_object(
         value_balance_zat: value_balance.zatoshis(),
         flags: bundle.map(|bundle| {
             let flags = bundle.flags();
-            OrchardFlags::new(flags.outputs_enabled(), flags.spends_enabled())
+            OrchardFlags {
+                enable_outputs: flags.outputs_enabled(),
+                enable_spends: flags.spends_enabled(),
+                #[cfg(zcash_unstable = "nu8")]
+                enable_cross_address: is_v7.then(|| flags.cross_address_enabled()),
+            }
         }),
         anchor: bundle.map(|bundle| {
             let mut anchor = bundle.anchor().to_bytes();
@@ -909,6 +1064,12 @@ impl Default for TransactionObject {
             expiry_height: None,
             block_hash: None,
             block_time: None,
+            #[cfg(zcash_unstable = "nu8")]
+            value_pool_deltas: None,
+            #[cfg(zcash_unstable = "nu8")]
+            coinbase: None,
+            #[cfg(zcash_unstable = "nu8")]
+            consensus_branch_id: None,
         }
     }
 }
@@ -928,6 +1089,15 @@ impl TransactionObject {
         txid: transaction::Hash,
     ) -> Self {
         let block_time = block_time.map(|bt| bt.timestamp());
+        #[cfg(zcash_unstable = "nu8")]
+        let is_v7 = tx.tx_version() == TxVersion::V7;
+        let orchard_bundle = tx.orchard_bundle();
+        // Historically RPC reports an empty Orchard object if there is no bundle.
+        // For v7 the object reflects the actual bundle map.
+        #[cfg(zcash_unstable = "nu8")]
+        let include_orchard = !is_v7 || orchard_bundle.is_some();
+        #[cfg(not(zcash_unstable = "nu8"))]
+        let include_orchard = true;
         Self {
             hex: tx.clone().into(),
             height: if in_active_chain.unwrap_or_default() {
@@ -1075,12 +1245,21 @@ impl TransactionObject {
                 .collect(),
             value_balance: Some(Zec::from(tx.sapling_value_balance().sapling_amount()).lossy_zec()),
             value_balance_zat: Some(tx.sapling_value_balance().sapling_amount().zatoshis()),
-            orchard: Some(orchard_shaped_object(
-                tx.orchard_bundle(),
-                tx.orchard_value_balance().orchard_amount(),
-            )),
+            orchard: include_orchard.then(|| {
+                orchard_shaped_object(
+                    orchard_bundle,
+                    tx.orchard_value_balance().orchard_amount(),
+                    #[cfg(zcash_unstable = "nu8")]
+                    is_v7,
+                )
+            }),
             ironwood: tx.ironwood_bundle().map(|bundle| {
-                orchard_shaped_object(Some(bundle), tx.ironwood_value_balance().ironwood_amount())
+                orchard_shaped_object(
+                    Some(bundle),
+                    tx.ironwood_value_balance().ironwood_amount(),
+                    #[cfg(zcash_unstable = "nu8")]
+                    is_v7,
+                )
             }),
             binding_sig: tx.sapling_bundle().map(|b| {
                 let sig: [u8; 64] = b.authorization().binding_sig.into();
@@ -1111,6 +1290,21 @@ impl TransactionObject {
             },
             block_hash,
             block_time,
+            #[cfg(zcash_unstable = "nu8")]
+            value_pool_deltas: is_v7.then(|| {
+                tx.value_pool_deltas()
+                    .iter()
+                    .map(|(&bundle_type, &(bundle_variant, value))| ValuePoolDelta {
+                        bundle_type: bundle_type.to_u64(),
+                        bundle_variant: bundle_variant.to_u64(),
+                        value_zat: value.into(),
+                    })
+                    .collect()
+            }),
+            #[cfg(zcash_unstable = "nu8")]
+            coinbase: tx.coinbase_bundle().map(CoinbaseMetadata::from),
+            #[cfg(zcash_unstable = "nu8")]
+            consensus_branch_id: is_v7.then(|| u32::from(tx.consensus_branch_id()).to_be_bytes()),
         }
     }
 
@@ -1119,8 +1313,8 @@ impl TransactionObject {
     ///
     /// `spent_utxos` maps each spent outpoint to the output it spends. Coinbase transactions
     /// spend no outputs and have no fee, so they are left unchanged. A `prevout` object is set
-    /// for every input whose spent output is present in `spent_utxos`; the `fee` is only set when
-    /// every spent output is present, because the value balance is otherwise incomplete.
+    /// for every input whose spent output is present in `spent_utxos`. The v7 fee was validated
+    /// when the transaction was mined. The pre-v7 fee requires all spent outputs to be present.
     pub fn add_prevouts(
         &mut self,
         tx: &Transaction,
@@ -1150,7 +1344,16 @@ impl TransactionObject {
             )));
         }
 
-        // The fee needs every spent output to complete the value balance.
+        #[cfg(zcash_unstable = "nu8")]
+        if tx.tx_version() == TxVersion::V7 {
+            let fee = u64::from(tx.fee_amount().unwrap_or(Zatoshis::ZERO));
+            let fee = Amount::<NonNegative>::try_from(fee)
+                .expect("Zatoshis and a nonnegative Amount have the same range");
+            self.fee = Some(Zec::from(fee).lossy_zec());
+            return;
+        }
+
+        // The pre-v7 fee needs every spent output to complete the value balance.
         if tx
             .spent_outpoints()
             .all(|outpoint| spent_utxos.contains_key(&outpoint))
@@ -1169,6 +1372,109 @@ mod tests {
     use super::*;
 
     use zebra_chain::{block::Block, serialization::ZcashDeserializeInto, transparent::Output};
+
+    #[cfg(zcash_unstable = "nu8")]
+    #[test]
+    fn nu8_transaction_reports_fee_delta_without_prevouts() {
+        use zebra_chain::{transaction::LockTime, transparent};
+
+        let fee = Amount::try_from(2_000).unwrap();
+        let tx = Arc::new(Transaction::test_v7(
+            vec![transparent::Input::PrevOut {
+                outpoint: transparent::OutPoint::from_usize(transaction::Hash([1; 32]), 0),
+                unlock_script: Script::new(&[]),
+                sequence: 0,
+            }],
+            vec![Output::new(
+                Amount::try_from(7_000).unwrap(),
+                Script::new(&[0x51]),
+            )],
+            LockTime::Height(Height(10)),
+            Height(20),
+            fee,
+        ));
+        let net = Network::new_regtest(Default::default());
+        let mut object = TransactionObject::from_transaction(
+            tx.clone(),
+            Some(Height(12)),
+            Some(1),
+            &net,
+            None,
+            None,
+            Some(true),
+            tx.hash(),
+        );
+        object.add_prevouts(&tx, &HashMap::new(), &net);
+        let json = serde_json::to_value(&object).unwrap();
+        assert!(json.get("coinbase").is_none());
+        assert!(json["vin"][0].get("prevout").is_none());
+        assert_eq!(json["locktime"], 10);
+        assert_eq!(json["consensusBranchId"], "fffffffb");
+        assert_eq!(json["fee"], Zec::from(fee).lossy_zec());
+        assert_eq!(
+            json["valuePoolDeltas"],
+            serde_json::json!([
+                { "bundleType": 0, "bundleVariant": 0, "valueZat": 2000 },
+                { "bundleType": 5, "bundleVariant": 0, "valueZat": -2000 },
+            ])
+        );
+    }
+
+    #[cfg(zcash_unstable = "nu8")]
+    #[test]
+    fn nu8_coinbase_reports_signals_and_full_wire_height() {
+        use zcash_primitives::transaction::zip248::{
+            LevelOfSupport, MinerSignal, PollDigest, SignalCode,
+        };
+
+        let coinbase = CoinbaseBundle::from_parts(
+            BlockHeight::from_u32(u32::MAX),
+            Zatoshis::from_u64(1).unwrap(),
+            Zatoshis::ZERO,
+            vec![0xaa, 0xbb],
+            vec![MinerSignal::from_parts(
+                SignalCode::new(7),
+                LevelOfSupport::new(63),
+            )],
+            Some(PollDigest::new([0x42; 16])),
+        )
+        .unwrap();
+        let tx = Transaction::test_v7_coinbase(
+            coinbase,
+            vec![Output::new(
+                Amount::try_from(1).unwrap(),
+                Script::new(&[0x51]),
+            )],
+            Amount::zero(),
+        );
+        let bytes = tx.zcash_serialize_to_vec().unwrap();
+        let tx: Transaction = bytes.as_slice().zcash_deserialize_into().unwrap();
+        let hash = tx.hash();
+        let object = TransactionObject::from_transaction(
+            Arc::new(tx),
+            None,
+            None,
+            &Network::new_regtest(Default::default()),
+            None,
+            None,
+            None,
+            hash,
+        );
+        let json = serde_json::to_value(&object).unwrap();
+        assert_eq!(json["vin"], serde_json::json!([]));
+        assert_eq!(json["expiryheight"], u32::MAX);
+        assert_eq!(
+            json["coinbase"],
+            serde_json::json!({
+                "blockHeight": u32::MAX,
+                "blockSubsidyZat": 1,
+                "lockboxValueZat": 0,
+                "coinbaseData": "aabb",
+                "minerSignals": [{ "signalCode": 7, "levelOfSupport": 63 }],
+                "pollDigest": "42".repeat(16),
+            })
+        );
+    }
 
     /// Returns the first non-coinbase, transparent-only transaction in the mainnet block vectors.
     ///

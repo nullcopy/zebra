@@ -143,6 +143,11 @@ impl Commitment {
                 ChainHistoryBlockTxAuthCommitmentHash(bytes),
             )),
 
+            #[cfg(zcash_unstable = "nu8")]
+            (Nu8, _) => Ok(ChainHistoryBlockTxAuthCommitment(
+                ChainHistoryBlockTxAuthCommitmentHash(bytes),
+            )),
+
             #[cfg(zcash_unstable = "zfuture")]
             (ZFuture, _) => Ok(ChainHistoryBlockTxAuthCommitment(
                 ChainHistoryBlockTxAuthCommitmentHash(bytes),

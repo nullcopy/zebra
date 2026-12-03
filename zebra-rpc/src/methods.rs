@@ -154,6 +154,8 @@ pub(super) const PARAM_LIMIT_DESC: &str = "The maximum number of subtrees to ret
 pub(super) const PARAM_REQUEST_DESC: &str = "The request object containing the parameters.";
 pub(super) const PARAM_INDEX_DESC: &str = "The index of the subtree to return.";
 pub(super) const PARAM_RAW_TRANSACTION_HEX_DESC: &str = "The hex-encoded raw transaction bytes.";
+#[cfg(zcash_unstable = "nu8")]
+pub(super) const PARAM_HEXSTRING_DESC: &str = "The complete transaction encoded as hex.";
 #[allow(non_upper_case_globals)]
 pub(super) const PARAM__ALLOW_HIGH_FEES_DESC: &str = "Whether to allow high fees.";
 pub(super) const PARAM_NUM_BLOCKS_DESC: &str = "The number of blocks to return.";
@@ -176,6 +178,104 @@ pub(super) const PARAM_INCLUDE_MEMPOOL_DESC: &str =
 
 #[cfg(test)]
 mod tests;
+
+// jsonrpsee does not preserve cfg attributes on individual method registrations.
+#[cfg(zcash_unstable = "nu8")]
+#[rpc(server)]
+/// RPC methods available in experimental NU8 builds.
+pub(crate) trait Nu8Rpc {
+    /// Decodes a transaction without submitting it or looking up chain context.
+    ///
+    /// zcashd reference: [`decoderawtransaction`](https://zcash.github.io/rpc/decoderawtransaction.html)
+    /// method: post
+    /// tags: transaction
+    ///
+    /// # Parameters
+    ///
+    /// - `hexstring`: (string, required) The complete transaction encoded as hex.
+    ///
+    /// The server can return a busy error if all transaction decoder workers are in use.
+    #[method(name = "decoderawtransaction")]
+    async fn decode_raw_transaction(
+        &self,
+        hexstring: String,
+    ) -> Result<Box<serde_json::value::RawValue>>;
+}
+
+/// Network and CPU budget shared by a server's experimental transaction decoder.
+#[cfg(zcash_unstable = "nu8")]
+pub(crate) struct Nu8RpcImpl {
+    network: Network,
+    decode_permits: Arc<tokio::sync::Semaphore>,
+}
+
+#[cfg(zcash_unstable = "nu8")]
+impl Nu8RpcImpl {
+    pub(crate) fn new(network: Network) -> Self {
+        let parallelism = std::thread::available_parallelism().map_or(1, |cpus| cpus.get().min(4));
+        Self {
+            network,
+            decode_permits: Arc::new(tokio::sync::Semaphore::new(parallelism)),
+        }
+    }
+}
+
+#[cfg(zcash_unstable = "nu8")]
+#[async_trait]
+impl Nu8RpcServer for Nu8RpcImpl {
+    async fn decode_raw_transaction(
+        &self,
+        hexstring: String,
+    ) -> Result<Box<serde_json::value::RawValue>> {
+        let max_hex_bytes = block::MAX_BLOCK_BYTES * 2;
+        if u64::try_from(hexstring.len()).map_misc_error()? > max_hex_bytes {
+            return Err(ErrorObject::owned(
+                i32::from(server::error::LegacyCode::Deserialization),
+                "Transaction hex exceeds the block size limit",
+                None::<()>,
+            ));
+        }
+
+        // Don't queue more CPU work than we allow to run. The worker owns the permit, so
+        // canceling a request cannot release its permit while decoding is still in progress.
+        let permit = self
+            .decode_permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ErrorObject::from(ErrorCode::ServerIsBusy))?;
+        let network = self.network.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let bytes =
+                Vec::from_hex(hexstring).map_error(server::error::LegacyCode::Deserialization)?;
+            let mut remaining = bytes.as_slice();
+            let tx = Transaction::zcash_deserialize(&mut remaining)
+                .map_error(server::error::LegacyCode::Deserialization)?;
+            remaining.is_empty().then_some(()).ok_or_error(
+                server::error::LegacyCode::Deserialization,
+                "Trailing bytes after transaction",
+            )?;
+            let txid = tx.hash();
+            let object = TransactionObject::from_transaction(
+                Arc::new(tx),
+                None,
+                None,
+                &network,
+                None,
+                None,
+                None,
+                txid,
+            );
+            // Serialize here as well; the RPC runtime only needs to copy the JSON.
+            serde_json::value::to_raw_value(&object).map_misc_error()
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .map_misc_error()?
+            .map_misc_error()?
+    }
+}
 
 #[rpc(server)]
 /// RPC method signatures.
@@ -1595,8 +1695,17 @@ where
         // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/rawtransaction.cpp#L1259-L1260>
         let raw_transaction_bytes = Vec::from_hex(raw_transaction_hex)
             .map_error(server::error::LegacyCode::Deserialization)?;
-        let raw_transaction = Transaction::zcash_deserialize(&*raw_transaction_bytes)
+        let mut remaining = raw_transaction_bytes.as_slice();
+        let raw_transaction = Transaction::zcash_deserialize(&mut remaining)
             .map_error(server::error::LegacyCode::Deserialization)?;
+        #[cfg(zcash_unstable = "nu8")]
+        (raw_transaction.tx_version() != zcash_primitives::transaction::TxVersion::V7
+            || remaining.is_empty())
+        .then_some(())
+        .ok_or_error(
+            server::error::LegacyCode::Deserialization,
+            "Trailing bytes after v7 transaction",
+        )?;
 
         let transaction_hash = raw_transaction.hash();
 
@@ -1735,7 +1844,7 @@ where
             // below: issuing this read while those requests are in flight would contend with them
             // for a bounded `read_state` buffer's slot and deadlock, because `futs` is not polled
             // while this future is awaited. A spent output not found in the best chain is absent
-            // from the map, so its input gets no `prevout` and its transaction gets no `fee`.
+            // from the map, so its input gets no `prevout`; pre-v7 transactions also lose `fee`.
             let spent_outputs = if verbosity == 3 {
                 let response = self
                     .read_state
@@ -3029,9 +3138,8 @@ where
 
         // - Processing fetched data to create a transaction template
         //
-        // Apart from random weighted transaction selection,
-        // the template only depends on the previously fetched data.
-        // This processing never fails.
+        // Apart from random weighted transaction selection, the template only depends on the
+        // previously fetched data.
 
         tracing::debug!(
             mempool_tx_hashes = ?mempool_txs
@@ -3056,7 +3164,8 @@ where
             mempool_tx_deps,
             Some(&coinbase_cache),
             parent_nsm_value_balance,
-        );
+        )
+        .map_misc_error()?;
 
         tracing::debug!(
             selected_mempool_tx_hashes = ?mempool_txs
@@ -3076,7 +3185,8 @@ where
             server_long_poll_id,
             mempool_txs,
             submit_old,
-        );
+        )
+        .map_misc_error()?;
         metrics::histogram!("rpc.getblocktemplate.build.duration_seconds")
             .record(build_started.elapsed().as_secs_f64());
 

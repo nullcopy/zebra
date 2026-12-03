@@ -211,16 +211,9 @@ pub struct BlockResponse {
     /// will be checked during contextual validation.
     pub tx_id: UnminedTxId,
 
-    /// The miner fee for this transaction.
+    /// The gross fee paid by this transaction, before the block's ZIP 235 contribution.
     ///
-    /// `None` for coinbase transactions.
-    ///
-    /// # Consensus
-    ///
-    /// > The remaining value in the transparent transaction value pool
-    /// > of a coinbase transaction is destroyed.
-    ///
-    /// <https://zips.z.cash/protocol/protocol.pdf#transactions>
+    /// `None` for coinbase transactions, which collect fees rather than pay them.
     pub miner_fee: Option<Amount<NonNegative>>,
 
     /// The total number of transparent signature operations counted for block
@@ -325,6 +318,13 @@ where
             // The UTXOs are required for almost all the async checks.
             let (spent_utxos, spent_outputs) =
                 Self::block_spent_utxos(tx.clone(), known_utxos, state.clone()).await?;
+
+            #[cfg(zcash_unstable = "nu8")]
+            if tx.coinbase_bundle().is_some() {
+                tx.value_balance(&spent_utxos)
+                    .and_then(|balance| balance.check_v7_transparent_delta(&tx))
+                    .map_err(TransactionError::InvalidV7ValueBalance)?;
+            }
 
             let cached_ffi_transaction =
                 Arc::new(CachedFfiTransaction::new(tx.clone(), Arc::new(spent_outputs), nu).map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?);
@@ -837,6 +837,8 @@ pub(crate) fn check_block_context_rules(
         TxVersion::V4 => verify_v4_transaction_network_upgrade(tx, block.network_upgrade),
         TxVersion::V5 => verify_v5_transaction_network_upgrade(tx, block.network_upgrade),
         TxVersion::V6 => verify_v6_transaction_network_upgrade(tx, block.network_upgrade),
+        #[cfg(zcash_unstable = "nu8")]
+        TxVersion::V7 => Ok(()), // Checked in the common v7 rules above.
         _ => Err(TransactionError::WrongVersion),
     }
 }
@@ -868,6 +870,11 @@ fn check_common_consensus_rules(
     network_upgrade: NetworkUpgrade,
     network: &Network,
 ) -> Result<(), TransactionError> {
+    #[cfg(zcash_unstable = "nu8")]
+    if tx.tx_version() == TxVersion::V7 {
+        check::v7_consensus_rules(tx, height, network_upgrade)?;
+    }
+
     check_structure_and_network_rules(tx, height, network_upgrade, network)?;
 
     if tx.is_coinbase() {
@@ -1040,9 +1047,8 @@ fn dispatch_version_verification(
     cached_ffi_transaction: Arc<CachedFfiTransaction>,
     tx_id: UnminedTxId,
 ) -> Result<AsyncChecks, TransactionError> {
-    // V5 and V6 transactions always have a witnessed ID, so this is `Some` for the versions that
-    // reach the Orchard verifiers below. It stays an `Option` rather than an assertion because a
-    // missing ID only costs a cache miss, and consensus code must not panic on transaction data.
+    // V5 and later transactions have a witnessed ID. Keep this fallible rather than asserting
+    // the ID's form in consensus code.
     let wtx_id = match tx_id {
         UnminedTxId::Witnessed(wtx_id) => Some(wtx_id),
         UnminedTxId::Legacy(_) => None,
@@ -1072,6 +1078,8 @@ fn dispatch_version_verification(
             tx_id,
             wtx_id,
         ),
+        #[cfg(zcash_unstable = "nu8")]
+        TxVersion::V7 => verify_v7_transaction(tx, nu, script_verifier, cached_ffi_transaction),
         #[allow(unreachable_patterns)]
         _ => {
             tracing::debug!(?tx, "got transaction with unsupported version");
@@ -1171,6 +1179,12 @@ fn verify_v4_transaction_network_upgrade(
             network_upgrade,
         )),
 
+        #[cfg(zcash_unstable = "nu8")]
+        NetworkUpgrade::Nu8 => Err(TransactionError::UnsupportedByNetworkUpgrade(
+            transaction.version(),
+            network_upgrade,
+        )),
+
         #[cfg(zcash_unstable = "zfuture")]
         NetworkUpgrade::ZFuture => Err(TransactionError::UnsupportedByNetworkUpgrade(
             transaction.version(),
@@ -1247,6 +1261,9 @@ fn verify_v5_transaction_network_upgrade(
         | NetworkUpgrade::Nu6_3
         | NetworkUpgrade::Nu7 => Ok(()),
 
+        #[cfg(zcash_unstable = "nu8")]
+        NetworkUpgrade::Nu8 => Ok(()),
+
         #[cfg(zcash_unstable = "zfuture")]
         NetworkUpgrade::ZFuture => Ok(()),
 
@@ -1297,6 +1314,67 @@ fn verify_v6_transaction(
     )
 }
 
+/// Verifies a v7 transaction with separate signature digests for each shielded bundle's
+/// spends/actions and its binding signature. Orchard and Ironwood use the NU6.3 circuit.
+#[cfg(zcash_unstable = "nu8")]
+fn verify_v7_transaction(
+    tx: &Transaction,
+    nu: NetworkUpgrade,
+    script_verifier: script::Verifier,
+    cached_ffi_transaction: Arc<CachedFfiTransaction>,
+) -> Result<AsyncChecks, TransactionError> {
+    if nu != NetworkUpgrade::Nu8 {
+        return Err(TransactionError::UnsupportedByNetworkUpgrade(
+            tx.version(),
+            nu,
+        ));
+    }
+
+    // Bind cache entries to the transaction supplying the bundles, not request metadata.
+    let UnminedTxId::Witnessed(wtx_id) = tx.unmined_id() else {
+        return Err(TransactionError::WrongVersion);
+    };
+    let sighasher = cached_ffi_transaction.sighasher();
+    let mut checks = AsyncChecks::new();
+    if let Some(bundle) = sighasher.sapling_bundle() {
+        let (indexed, binding) = sighasher
+            .v7_sapling_sighashes()
+            .map_err(|_| TransactionError::SaplingVerificationFailed)?;
+        queue_sapling_item(
+            &mut checks,
+            primitives::sapling::Item::new_v7(bundle, indexed, binding, wtx_id),
+        );
+    }
+
+    if let Some(bundle) = sighasher.orchard_bundle() {
+        let (indexed, binding) = sighasher
+            .v7_orchard_sighashes()
+            .map_err(|_| TransactionError::Halo2VerificationFailed)?;
+        queue_orchard_item(
+            &mut checks,
+            primitives::halo2::cached_orchard_v6_verifier(),
+            primitives::halo2::Item::new_v7(bundle, indexed, binding, wtx_id),
+        );
+    }
+
+    if let Some(bundle) = sighasher.ironwood_bundle() {
+        let (indexed, binding) = sighasher
+            .v7_ironwood_sighashes()
+            .map_err(|_| TransactionError::Halo2VerificationFailed)?;
+        queue_orchard_item(
+            &mut checks,
+            primitives::halo2::cached_orchard_v6_verifier(),
+            primitives::halo2::Item::new_v7(bundle, indexed, binding, wtx_id),
+        );
+    }
+
+    Ok(checks.and(verify_transparent_inputs_and_outputs(
+        tx,
+        script_verifier,
+        cached_ffi_transaction,
+    )?))
+}
+
 /// Verifies that a V6 `transaction` is supported by `network_upgrade`.
 ///
 /// V6 transactions are only valid from NU6.3 onward.
@@ -1306,6 +1384,9 @@ fn verify_v6_transaction_network_upgrade(
 ) -> Result<(), TransactionError> {
     match network_upgrade {
         NetworkUpgrade::Nu6_3 | NetworkUpgrade::Nu7 => Ok(()),
+
+        #[cfg(zcash_unstable = "nu8")]
+        NetworkUpgrade::Nu8 => Ok(()),
 
         #[cfg(zcash_unstable = "zfuture")]
         NetworkUpgrade::ZFuture => Ok(()),
@@ -1488,16 +1569,22 @@ fn verify_sapling_bundle(
     //
     // https://zips.z.cash/protocol/protocol.pdf#txnconsensus
     if let Some(bundle) = bundle {
-        let verifier = primitives::sapling::VERIFIER.clone();
-        #[cfg(test)]
-        let verifier = tests::SAPLING_CACHE_VERIFIER
-            .try_with(Clone::clone)
-            .unwrap_or(verifier);
-        async_checks
-            .push(verifier.oneshot(primitives::sapling::Item::new(bundle, *sighash, tx_id)));
+        queue_sapling_item(
+            &mut async_checks,
+            primitives::sapling::Item::new(bundle, *sighash, tx_id),
+        );
     }
 
     async_checks
+}
+
+fn queue_sapling_item(checks: &mut AsyncChecks, item: primitives::sapling::Item) {
+    let verifier = primitives::sapling::VERIFIER.clone();
+    #[cfg(test)]
+    let verifier = tests::SAPLING_CACHE_VERIFIER
+        .try_with(Clone::clone)
+        .unwrap_or(verifier);
+    checks.push(verifier.oneshot(item));
 }
 
 /// Verifies a **v5** transaction's Orchard bundle.
@@ -1577,28 +1664,40 @@ fn queue_orchard_bundle(
             None => primitives::halo2::Item::new(bundle, *sighash),
         };
 
-        let verifier = select_verifier().clone();
-        #[cfg(test)]
-        let verifier = tests::HALO2_CACHE_VERIFIER
-            .try_with(Clone::clone)
-            .unwrap_or(verifier);
-        async_checks.push(verifier.oneshot(item));
+        queue_orchard_item(&mut async_checks, select_verifier(), item);
     }
 
     async_checks
 }
 
-/// Calculates the miner fee from the transaction's value balance.
+fn queue_orchard_item(
+    checks: &mut AsyncChecks,
+    verifier: &primitives::halo2::CachedVerifierService,
+    item: primitives::halo2::Item,
+) {
+    let verifier = verifier.clone();
+    #[cfg(test)]
+    let verifier = tests::HALO2_CACHE_VERIFIER
+        .try_with(Clone::clone)
+        .unwrap_or(verifier);
+    checks.push(verifier.oneshot(item));
+}
+
+/// Validates the transaction's gross fee using the outputs it actually spends.
 fn miner_fee(
     tx: &Transaction,
     spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
 ) -> Result<Amount<NonNegative>, TransactionError> {
-    match tx.value_balance(spent_utxos) {
-        Ok(value_balance) => value_balance
-            .remaining_transaction_value()
-            .map_err(|_| TransactionError::IncorrectFee),
-        Err(_) => Err(TransactionError::IncorrectFee),
-    }
+    tx.value_balance(spent_utxos)
+        .and_then(|balance| balance.transaction_fee(tx))
+        .map_err(|_error| {
+            #[cfg(zcash_unstable = "nu8")]
+            if tx.version() == 7 {
+                return TransactionError::InvalidV7ValueBalance(_error);
+            }
+
+            TransactionError::IncorrectFee
+        })
 }
 
 /// A set of unordered asynchronous checks that should succeed.

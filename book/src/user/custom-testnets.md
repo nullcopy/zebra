@@ -36,7 +36,6 @@ have no crossover. Set an explicit height for accelerated tests, as in the
 [Regtest example](regtest.md#testing-nu7-reissuance).
 Existing private chains that started reissuance at NU7 must explicitly retain
 that height or restart from before activation with the new schedule.
-Public NU7 activation heights remain unset.
 
 Public Mainnet and Testnet use their historical pre-NU6 shortfalls: 36,858,445,520
 and 55,768,414,957 zatoshis respectively. Testnets using public Testnet magic inherit
@@ -58,6 +57,27 @@ The legacy `post_nu6_funding_streams` field uses post-NU6 defaults even when
 
 Regtest skips public DNS seeders before resolving initial peers. Explicitly
 configured local peers remain supported.
+
+An experimental build with `zcash_unstable = "nu8"` accepts a `NU8` height in
+`[network.testnet_parameters.activation_heights]` on configured Testnet and
+Regtest. Omit `NU8` to leave it disabled. Earlier upgrades omitted from the
+schedule follow the usual implicit activation rules: set `NU7` separately to
+run blocks under NU7 before NU8. NU8 is not scheduled on either public network.
+For a configured Testnet, use distinct wire magic, private peers, and checkpoint
+data for that chain. On any NU8 network, checkpoints must start with that
+network's genesis hash. Do not use the built-in public Testnet checkpoint list
+(`checkpoints = true`) or copy public Testnet checkpoint hashes beyond genesis
+into a file or an inline list, even for heights before NU8 activation.
+At least one checkpoint must cover the mandatory historical checkpoint height
+before NU8. NU8 and later blocks receive full verification even if the custom
+list contains later checkpoints.
+
+V7 mining cannot encode nonzero one-time NU6.1 lockbox disbursements. If NU6.1
+activates at NU8, explicitly or because NU6.1 and intervening upgrades are
+omitted, the node rejects a nonzero disbursement at startup. Set NU6.1 to an
+earlier height, clear `lockbox_disbursements` with `[]`, or configure only zero
+amounts. Configured Testnets inherit the public Testnet disbursements unless
+overridden.
 
 ## Usage
 

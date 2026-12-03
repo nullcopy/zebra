@@ -30,6 +30,8 @@ use super::*;
 mod mempool_reuse;
 mod mining_candidate;
 mod nu7;
+#[cfg(zcash_unstable = "nu8")]
+mod nu8;
 mod proposals;
 
 static VALID_BLOCK_TRANSCRIPT: Lazy<Vec<(Request, Result<block::Hash, ExpectedTranscriptError>)>> =

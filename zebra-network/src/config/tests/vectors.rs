@@ -378,6 +378,240 @@ fn public_nsm_seed_survives_config_roundtrip_and_rejects_override() {
 }
 
 #[test]
+#[cfg(not(zcash_unstable = "nu8"))]
+fn nu8_configuration_requires_an_experimental_build() {
+    for network in ["Mainnet", "Testnet", "Regtest"] {
+        let config = format!(
+            "network = '{network}'\n\
+             [testnet_parameters.activation_heights]\n\
+             NU8 = 20\n"
+        );
+        let error = toml::from_str::<Config>(&config).unwrap_err().to_string();
+        assert!(error.contains("unknown field `NU8`"), "{error}");
+    }
+    assert!(NetworkUpgrade::try_from(0xffff_fffb).is_err());
+}
+
+#[test]
+#[cfg(zcash_unstable = "nu8")]
+fn nu8_configuration_roundtrips_and_isolates_custom_testnet() {
+    const ACTIVATIONS: &str = "\
+        [testnet_parameters.activation_heights]\n\
+        Canopy = 1\n\
+        NU7 = 10\n\
+        NU8 = 20\n";
+    assert!(
+        toml::from_str::<Config>(&format!("network = 'Mainnet'\n{ACTIVATIONS}"))
+            .unwrap_err()
+            .to_string()
+            .contains("NU8 activation can only be configured on Testnet or Regtest")
+    );
+
+    let custom_testnet = "\
+        network = 'Testnet'\n\
+        initial_testnet_peers = ['127.0.0.1:18233']\n\
+        [testnet_parameters]\n\
+        network_name = 'PrivateNu8'\n\
+        slow_start_interval = 0\n\
+        funding_streams = []\n\
+        lockbox_disbursements = []\n";
+    let uses_public_magic = format!("{custom_testnet}{ACTIVATIONS}");
+    assert!(toml::from_str::<Config>(&uses_public_magic)
+        .unwrap_err()
+        .to_string()
+        .contains("network_magic distinct from public Testnet"));
+
+    let custom_testnet = format!("{custom_testnet}network_magic = [29, 42, 248, 8]\n{ACTIVATIONS}");
+    let defaults = Config::default();
+    let public_seed = defaults.initial_testnet_peers.first().unwrap();
+    let uses_public_seed = custom_testnet.replace("127.0.0.1:18233", public_seed.as_str());
+    assert!(toml::from_str::<Config>(&uses_public_seed)
+        .unwrap_err()
+        .to_string()
+        .contains("cannot use default initial peers"));
+    let regtest = format!("network = 'Regtest'\n{ACTIVATIONS}");
+    for (source, directory) in [
+        (custom_testnet, "privatenu8-1d2af808"),
+        (regtest, "regtest"),
+    ] {
+        let config: Config = toml::from_str(&source).unwrap();
+        let network = &config.network;
+        assert_eq!(network.directory_name(), directory);
+        assert_eq!(network.checkpoint_list().max_height(), Height(0));
+        assert_eq!(
+            network.checkpoint_list().hash(Height(0)),
+            Some(network.genesis_hash())
+        );
+        assert_eq!(
+            NetworkUpgrade::current(network, Height(19)),
+            NetworkUpgrade::Nu7
+        );
+        assert_eq!(
+            NetworkUpgrade::current(network, Height(20)),
+            NetworkUpgrade::Nu8
+        );
+
+        let serialized = toml::to_string(&config).unwrap();
+        assert!(serialized.contains("NU8 = 20"), "{serialized}");
+        let decoded: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(decoded.network, config.network);
+        assert_eq!(decoded.initial_testnet_peers, config.initial_testnet_peers);
+    }
+}
+
+#[cfg(zcash_unstable = "nu8")]
+#[test]
+fn nu8_configuration_rejects_nonzero_lockbox_disbursement_at_activation() {
+    const PAYOUT: &str = "t26ovBdKAJLtrvBsE2QGF4nqBkEuptuPFZz";
+    let disbursement = |amount: u32| {
+        format!("lockbox_disbursements = [{{ address = '{PAYOUT}', amount = {amount} }}]\n")
+    };
+    let positive = disbursement(1);
+    let zero = disbursement(0);
+
+    for (kind, nonzero) in [("Testnet", ""), ("Regtest", positive.as_str())] {
+        let config_with = |earlier_activations, disbursements| {
+            toml::from_str::<Config>(&format!(
+                "network = '{kind}'\n\
+                 initial_testnet_peers = []\n\
+                 [testnet_parameters]\n\
+                 network_magic = [29, 42, 248, 8]\n\
+                 slow_start_interval = 0\n\
+                 funding_streams = []\n\
+                 {disbursements}\
+                 [testnet_parameters.activation_heights]\n\
+                 Canopy = 1\n\
+                 {earlier_activations}\
+                 NU8 = 20\n",
+            ))
+        };
+        for nu6_1 in ["", "'NU6.1' = 20\n"] {
+            let error = config_with(nu6_1, nonzero).unwrap_err().to_string();
+            assert!(
+                error.contains("activate NU6.1 before NU8, clear lockbox_disbursements"),
+                "{kind}: {error}",
+            );
+            for compatible in ["lockbox_disbursements = []\n", zero.as_str()] {
+                let config = config_with(nu6_1, compatible).unwrap();
+                assert_eq!(
+                    NetworkUpgrade::Nu6_1.activation_height(&config.network),
+                    Some(Height(20)),
+                );
+                assert!(config
+                    .network
+                    .lockbox_disbursement_total_amount(Height(20))
+                    .is_zero());
+            }
+        }
+        for before_nu8 in ["'NU6.1' = 10\n", "NU7 = 10\n"] {
+            let config = config_with(before_nu8, nonzero).unwrap();
+            assert!(!config
+                .network
+                .lockbox_disbursement_total_amount(Height(10))
+                .is_zero());
+            assert!(config
+                .network
+                .lockbox_disbursement_total_amount(Height(20))
+                .is_zero());
+        }
+    }
+
+    for kind in ["Mainnet", "Testnet"] {
+        let config: Config = toml::from_str(&format!("network = '{kind}'")).unwrap();
+        let height = NetworkUpgrade::Nu6_1
+            .activation_height(&config.network)
+            .unwrap();
+        assert!(!config
+            .network
+            .lockbox_disbursement_total_amount(height)
+            .is_zero());
+        assert_eq!(NetworkUpgrade::Nu8.activation_height(&config.network), None);
+    }
+}
+
+#[cfg(zcash_unstable = "nu8")]
+#[test]
+fn nu8_rejects_public_checkpoints_from_all_config_sources() {
+    use zebra_chain::block::Hash;
+
+    let public = Network::new_default_testnet();
+    let (height, hash) = public.checkpoint_list().iter_cloned().nth(1).unwrap();
+    let regtest = Network::new_regtest(Default::default());
+    let custom_hash = Hash([1; 32]);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("checkpoints.txt");
+    let file = toml::Value::String(path.to_str().unwrap().to_owned());
+
+    const PUBLIC_ERROR: &str = "cannot use public Testnet checkpoints beyond genesis";
+    const GENESIS_ERROR: &str = "first checkpoint hash must match genesis hash";
+    for (kind, genesis) in [
+        ("Testnet", public.genesis_hash()),
+        ("Regtest", regtest.genesis_hash()),
+    ] {
+        let config_with = |activation: Height, checkpoints: &str| {
+            toml::from_str::<Config>(&format!(
+                "network = '{kind}'\n\
+                 initial_testnet_peers = []\n\
+                 [testnet_parameters]\n\
+                 network_magic = [29, 42, 248, 8]\n\
+                 slow_start_interval = 0\n\
+                 funding_streams = []\n\
+                 lockbox_disbursements = []\n\
+                 checkpoints = {checkpoints}\n\
+                 [testnet_parameters.activation_heights]\n\
+                 Canopy = 1\n\
+                 NU8 = {}\n",
+                activation.0,
+            ))
+        };
+        let assert_rejected = |activation, checkpoints: &str, expected: &str| {
+            let error = config_with(activation, checkpoints)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{kind}, {checkpoints}: {error}");
+        };
+        let inline = |height: Height, hash: Hash| {
+            format!("[[0, {:?}], [{}, {:?}]]", genesis.0, height.0, hash.0)
+        };
+
+        // The copied public checkpoint is rejected at activation and before it, even with
+        // this network's correct genesis supplied in the file or inline list.
+        std::fs::write(&path, format!("0 {genesis}\n{} {hash}\n", height.0)).unwrap();
+        for activation in [height, height.next().unwrap()] {
+            let expected_builtin = if kind == "Regtest" {
+                GENESIS_ERROR
+            } else {
+                PUBLIC_ERROR
+            };
+            assert_rejected(activation, "true", expected_builtin);
+            assert_rejected(activation, &file.to_string(), PUBLIC_ERROR);
+            assert_rejected(activation, &inline(height, hash), PUBLIC_ERROR);
+        }
+
+        // Changing the claimed height of the copied hash cannot bypass the check.
+        assert_rejected(height, &inline(height.next().unwrap(), hash), PUBLIC_ERROR);
+        if kind == "Regtest" {
+            let public_genesis = public.genesis_hash();
+            assert_rejected(
+                height,
+                &format!("[[0, {:?}]]", public_genesis.0),
+                GENESIS_ERROR,
+            );
+        }
+
+        // Chain-specific files and inline lists are still supported beyond genesis.
+        std::fs::write(&path, format!("0 {genesis}\n{} {custom_hash}\n", height.0)).unwrap();
+        for checkpoints in [file.to_string(), inline(height, custom_hash)] {
+            let config = config_with(height, &checkpoints).unwrap();
+            assert_eq!(
+                config.network.checkpoint_list().hash(height),
+                Some(custom_hash)
+            );
+        }
+    }
+}
+
+#[test]
 fn incompatible_testnet_requires_isolated_magic() {
     let _init_guard = zebra_test::init();
     let uppercase_seed = Config::default()

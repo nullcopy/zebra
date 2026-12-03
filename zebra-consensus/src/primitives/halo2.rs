@@ -29,7 +29,7 @@ use tower_batch_control::{Batch, BatchControl, RequestWeight};
 use tower_fallback::Fallback;
 
 use super::{
-    cache::{CacheKey, Cached, CachedItem, ShieldedPool, CACHE_CAPACITY},
+    cache::{CacheKey, Cached, CachedItem, ShieldedPool, ShieldedSighashes, CACHE_CAPACITY},
     spawn_fifo, FALLBACK_PERMITS,
 };
 
@@ -126,7 +126,7 @@ pub struct Item {
     // shares the bundle instead of deep-copying its actions and multi-KB proof. `add_bundle` only
     // needs `&Bundle`.
     bundle: Arc<orchard::bundle::Bundle<orchard::bundle::Authorized, ZatBalance>>,
-    sighash: SigHash,
+    sighashes: ShieldedSighashes,
     cache_key: Option<CacheKey>,
 }
 
@@ -148,7 +148,7 @@ impl Item {
     ) -> Self {
         Self {
             bundle: Arc::new(bundle),
-            sighash,
+            sighashes: ShieldedSighashes::Shared(sighash),
             cache_key: None,
         }
     }
@@ -163,15 +163,31 @@ impl Item {
         wtx_id: WtxId,
     ) -> Self {
         let pool = ShieldedPool::from(bundle.bundle_version().value_pool());
+        let sighashes = ShieldedSighashes::Shared(sighash);
 
         Self {
             bundle: Arc::new(bundle),
-            sighash,
-            cache_key: Some(CacheKey::new(
-                UnminedTxId::Witnessed(wtx_id),
-                sighash.0,
-                pool,
-            )),
+            cache_key: Some(sighashes.cache_key(UnminedTxId::Witnessed(wtx_id), pool)),
+            sighashes,
+        }
+    }
+
+    /// Creates an item with the ordered action digests and binding digest of a v7 bundle.
+    ///
+    /// `wtx_id` must identify the transaction that contains `bundle`.
+    #[cfg(zcash_unstable = "nu8")]
+    pub(crate) fn new_v7(
+        bundle: orchard::bundle::Bundle<orchard::bundle::Authorized, ZatBalance>,
+        indexed: Vec<[u8; 32]>,
+        binding: SigHash,
+        wtx_id: WtxId,
+    ) -> Self {
+        let pool = ShieldedPool::from(bundle.bundle_version().value_pool());
+        let sighashes = ShieldedSighashes::v7(indexed, binding);
+        Self {
+            bundle: Arc::new(bundle),
+            cache_key: Some(sighashes.cache_key(UnminedTxId::Witnessed(wtx_id), pool)),
+            sighashes,
         }
     }
 
@@ -196,8 +212,9 @@ impl CachedItem for Item {
     ///
     /// [`WtxId`] commits to the transaction's effecting and authorizing data. The sighash
     /// additionally commits to the amounts and scripts of spent transparent outputs, which are
-    /// supplied by the verification context and are not part of the `WtxId`. The pool selects one
-    /// of the two Orchard-shaped bundles a v6 transaction can carry. The verifying key is absent
+    /// supplied by the verification context and are not part of the `WtxId`. For v7, the key
+    /// commits to all action digests in order and the binding digest. The pool selects one
+    /// of the two Orchard-shaped bundles a v6 or v7 transaction can carry. The verifying key is absent
     /// on purpose: each Orchard circuit era has its own cache, so an entry is only read back
     /// under the key it was written against (see [`orchard_v5_verifier_for`]).
     ///
@@ -217,10 +234,16 @@ impl QueueBatchVerify for BatchValidator<'_> {
     fn queue(
         &mut self,
         Item {
-            bundle, sighash, ..
+            bundle, sighashes, ..
         }: Item,
     ) -> Result<(), orchard::bundle::BatchError> {
-        self.add_bundle(bundle.as_ref(), sighash.0)
+        match sighashes {
+            ShieldedSighashes::Shared(sighash) => self.add_bundle(bundle.as_ref(), sighash.0),
+            #[cfg(zcash_unstable = "nu8")]
+            ShieldedSighashes::V7 { indexed, binding } => {
+                self.add_bundle_with_sighashes(bundle.as_ref(), &indexed, binding.0)
+            }
+        }
     }
 }
 
@@ -419,6 +442,9 @@ fn orchard_v5_verifiers_for(
         // by using a version 5 transaction". Verifying these under the NU6.2 fixed key would both
         // reject honest proofs (different key) and fail to enforce the restriction.
         Nu6_3 | Nu7 => (&VERIFIER_NU6_3_ONWARD, &CACHED_VERIFIER_NU6_3_ONWARD),
+
+        #[cfg(zcash_unstable = "nu8")]
+        Nu8 => (&VERIFIER_NU6_3_ONWARD, &CACHED_VERIFIER_NU6_3_ONWARD),
 
         // `ZFuture` only exists under the `zcash_unstable = "zfuture"` cfg. It is a post-NU6.3
         // upgrade, so it inherits the NU6.3 circuit and is bound to the NU6.3-onward key here on

@@ -667,6 +667,9 @@ fn sanitize_transaction_version(
             Sapling | Blossom | Heartwood | Canopy => 4,
             Nu5 | Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7 => 5,
 
+            #[cfg(zcash_unstable = "nu8")]
+            Nu8 => 5,
+
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => u8::MAX,
         }

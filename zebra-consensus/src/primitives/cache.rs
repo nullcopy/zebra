@@ -48,12 +48,15 @@ use std::{
 
 use futures::{future::BoxFuture, FutureExt};
 use tower::{Service, ServiceExt};
-use zebra_chain::transaction::UnminedTxId;
+use zebra_chain::transaction::{SigHash, UnminedTxId};
 
 use crate::BoxError;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, zcash_unstable = "nu8"))]
+pub(crate) use tests::{mixed_transaction, mutate_binding_signature};
 
 /// The number of verified keys retained per cache: one per bundle, or one per transparent input.
 ///
@@ -119,12 +122,65 @@ impl From<orchard::ValuePool> for ShieldedPool {
     }
 }
 
+/// All signature messages that a shielded verifier reads.
+#[derive(Clone, Debug)]
+pub(super) enum ShieldedSighashes {
+    /// One digest shared by all pre-v7 shielded signatures.
+    Shared(SigHash),
+    /// ZIP 248 uses one digest for each local index and one for binding.
+    #[cfg(zcash_unstable = "nu8")]
+    V7 {
+        indexed: Arc<[[u8; 32]]>,
+        binding: SigHash,
+    },
+}
+
+impl ShieldedSighashes {
+    #[cfg(zcash_unstable = "nu8")]
+    pub(super) fn v7(indexed: Vec<[u8; 32]>, binding: SigHash) -> Self {
+        Self::V7 {
+            indexed: indexed.into(),
+            binding,
+        }
+    }
+
+    /// Derives the cache key from the same contexts passed to the batch and fallback validators.
+    pub(super) fn cache_key(&self, tx_id: UnminedTxId, pool: ShieldedPool) -> CacheKey {
+        match self {
+            Self::Shared(sighash) => CacheKey::new(tx_id, sighash.0, pool),
+            #[cfg(zcash_unstable = "nu8")]
+            Self::V7 { indexed, binding } => {
+                // Fixed-width messages, with the binding hash first followed by every spend/action
+                // hash in order. The sequence length is implicit and there are no ambiguous
+                // boundaries.
+                let mut state = blake2b_simd::Params::new()
+                    .hash_length(32)
+                    .personal(b"ZebraV7SigHashes")
+                    .to_state();
+                state.update(&binding.0);
+                for sighash in indexed.iter() {
+                    state.update(sighash);
+                }
+                CacheKey::ShieldedV7 {
+                    tx_id,
+                    sighashes: state
+                        .finalize()
+                        .as_bytes()
+                        .try_into()
+                        .expect("the cache hasher was configured for a 32-byte digest"),
+                    pool,
+                }
+            }
+        }
+    }
+}
+
 /// A verification that has succeeded: a shielded bundle, or a transparent input's script.
 ///
 /// # Correctness
 ///
 /// A hit replaces a verification, so the key must determine every input that verification reads.
-/// For a shielded bundle, those are the bundle and the sighash.
+/// For a shielded bundle, those are the bundle and every sighash.
 ///
 /// The transaction ID determines the bundle, in both of the forms it takes:
 ///
@@ -142,6 +198,10 @@ impl From<orchard::ValuePool> for ShieldedPool {
 /// computed with no input index, so ZIP 143 and ZIP 243 leave the spent output out — but it does
 /// commit to the block's consensus branch id, which a v4 transaction ID does not carry, and which
 /// selects the verification a bundle is checked against.
+///
+/// A v7 key commits to the binding digest and the exact ordered list of spend/action digests.
+/// ZIP 248 commits all of these digests to the transparent previous outputs supplied by the
+/// verification context, the transaction's branch, and its effects.
 ///
 /// The verifying key is absent on purpose. Each Orchard circuit era has its own cache, so an
 /// entry is only ever read back under the key it was written against, and Sapling has one key
@@ -162,6 +222,19 @@ pub(crate) enum CacheKey {
 
         /// The signature digest used to verify the bundle's signatures.
         sighash: [u8; 32],
+
+        /// The bundle slot verified for this transaction.
+        pool: ShieldedPool,
+    },
+
+    /// A v7 shielded bundle with per-signature contexts.
+    #[cfg(zcash_unstable = "nu8")]
+    ShieldedV7 {
+        /// Witnessed transaction identity covering bundle effects and authorization.
+        tx_id: UnminedTxId,
+
+        /// Commitment to the exact binding and ordered signature digest list.
+        sighashes: [u8; 32],
 
         /// The bundle slot verified for this transaction.
         pool: ShieldedPool,

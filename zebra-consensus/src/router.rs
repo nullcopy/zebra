@@ -338,7 +338,8 @@ where
 
     let checkpoint_state_service = state_service.clone();
     let checkpoint_sync = config.checkpoint_sync;
-    let checkpoint_network = network.clone();
+    let (list, max_checkpoint_height) = init_checkpoint_list(config, network);
+    let startup_checkpoints = list.clone();
 
     let state_checkpoint_verify_handle = tokio::task::spawn(
         // TODO: move this into an async function?
@@ -347,9 +348,9 @@ where
 
             // # Consensus
             //
-            // We want to verify all available checkpoints, even if the node is not configured
-            // to use them for syncing. Zebra's checkpoints are updated with every release,
-            // which makes sure they include the latest settled network upgrade.
+            // Audit all checkpoints eligible for sync, even if checkpoint sync is disabled.
+            // Zebra's checkpoints are updated with every release, which makes sure they
+            // include the latest settled network upgrade.
             //
             // > A network upgrade is settled on a given network when there is a social
             // > consensus that it has activated with a given activation block hash.
@@ -361,10 +362,9 @@ where
             // > activation block hashes given in § 3.12 ‘Mainnet and Testnet’ on p. 20.
             //
             // <https://zips.z.cash/protocol/protocol.pdf#blockchain>
-            let full_checkpoints = checkpoint_network.checkpoint_list();
             let mut already_warned = false;
 
-            for (height, checkpoint_hash) in full_checkpoints.iter() {
+            for (height, checkpoint_hash) in startup_checkpoints.iter() {
                 let checkpoint_state_service = checkpoint_state_service.clone();
                 let request = zebra_state::Request::BestChainBlockHash(*height);
 
@@ -452,8 +452,6 @@ where
         Buffer::new(BoxService::new(mempool_transaction), VERIFIER_BUFFER_BOUND);
 
     // block verification
-    let (list, max_checkpoint_height) = init_checkpoint_list(config, network);
-
     let tip = match state_service
         .ready()
         .await
@@ -501,6 +499,27 @@ pub fn init_checkpoint_list(config: Config, network: &Network) -> (Arc<Checkpoin
     // TODO: Zebra parses the checkpoint list three times at startup.
     //       Instead, cache the checkpoint list for each `network`.
     let list = network.checkpoint_list();
+
+    #[cfg(zcash_unstable = "nu8")]
+    let nu8_activation = network
+        .activation_list()
+        .into_iter()
+        .find_map(|(height, nu)| {
+            (nu == zebra_chain::parameters::NetworkUpgrade::Nu8).then_some(height)
+        });
+
+    #[cfg(zcash_unstable = "nu8")]
+    let list = match nu8_activation {
+        Some(activation) if list.max_height() >= activation => Arc::new(
+            CheckpointList::from_list(
+                list.iter()
+                    .take_while(|(height, _)| **height < activation)
+                    .map(|(height, hash)| (*height, *hash)),
+            )
+            .expect("the validated checkpoint list retains genesis before NU8"),
+        ),
+        _ => list,
+    };
 
     let max_checkpoint_height = if config.checkpoint_sync {
         list.max_height()

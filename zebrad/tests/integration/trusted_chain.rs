@@ -250,6 +250,11 @@ fn rewrite_fork_block_header(
             ChainHistoryBlockTxAuthCommitmentHash::from_commitments(&hist_root, &auth_root)
                 .bytes_in_serialized_order()
         }
+        #[cfg(zcash_unstable = "nu8")]
+        NetworkUpgrade::Nu8 => {
+            ChainHistoryBlockTxAuthCommitmentHash::from_commitments(&hist_root, &auth_root)
+                .bytes_in_serialized_order()
+        }
         #[cfg(zcash_unstable = "zfuture")]
         NetworkUpgrade::ZFuture => {
             ChainHistoryBlockTxAuthCommitmentHash::from_commitments(&hist_root, &auth_root)

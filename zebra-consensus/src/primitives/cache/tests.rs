@@ -11,6 +11,12 @@ use zebra_chain::{
 
 use super::{CacheKey, ShieldedPool, VerifiedBundles};
 
+#[cfg(zcash_unstable = "nu8")]
+mod v7;
+
+#[cfg(zcash_unstable = "nu8")]
+pub(crate) use v7::{mixed_transaction, mutate_binding_signature};
+
 /// Returns a transaction ID with no witness, as a v1-v4 transaction has.
 fn legacy_tx_id(tag: u8) -> UnminedTxId {
     UnminedTxId::Legacy(Hash::from_bytes_in_display_order(&[tag; 32]))
