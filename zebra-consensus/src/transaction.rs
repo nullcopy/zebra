@@ -1072,13 +1072,7 @@ fn dispatch_version_verification(
             wtx_id,
         ),
         #[cfg(zcash_unstable = "nu8")]
-        TxVersion::V7 => verify_v7_transaction(
-            tx,
-            nu,
-            script_verifier,
-            cached_ffi_transaction,
-            wtx_id.ok_or(TransactionError::WrongVersion)?,
-        ),
+        TxVersion::V7 => verify_v7_transaction(tx, nu, script_verifier, cached_ffi_transaction),
         #[allow(unreachable_patterns)]
         _ => {
             tracing::debug!(?tx, "got transaction with unsupported version");
@@ -1321,7 +1315,6 @@ fn verify_v7_transaction(
     nu: NetworkUpgrade,
     script_verifier: script::Verifier,
     cached_ffi_transaction: Arc<CachedFfiTransaction>,
-    wtx_id: transaction::WtxId,
 ) -> Result<AsyncChecks, TransactionError> {
     if nu != NetworkUpgrade::Nu8 {
         return Err(TransactionError::UnsupportedByNetworkUpgrade(
@@ -1330,6 +1323,10 @@ fn verify_v7_transaction(
         ));
     }
 
+    // Bind cache entries to the transaction supplying the bundles, not request metadata.
+    let UnminedTxId::Witnessed(wtx_id) = tx.unmined_id() else {
+        return Err(TransactionError::WrongVersion);
+    };
     let sighasher = cached_ffi_transaction.sighasher();
     let mut checks = AsyncChecks::new();
     if let Some(bundle) = sighasher.sapling_bundle() {
