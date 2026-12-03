@@ -3,7 +3,6 @@
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use orchard::{
-    builder::BundlePadding,
     keys::{FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
     note::{NoteVersion, RandomSeed, Rho},
     tree::{MerkleHashOrchard, MerklePath as OrchardPath},
@@ -11,7 +10,7 @@ use orchard::{
 use sapling_crypto::{zip32::ExtendedSpendingKey, MerklePath, Node, Rseed};
 use tower::ServiceExt;
 use zcash_primitives::transaction::{
-    builder::{BuildConfig, Builder},
+    builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317::FeeRule,
 };
 use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
