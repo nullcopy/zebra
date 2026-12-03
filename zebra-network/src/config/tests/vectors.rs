@@ -462,10 +462,12 @@ fn nu8_configuration_roundtrips_and_isolates_custom_testnet() {
 #[cfg(zcash_unstable = "nu8")]
 #[test]
 fn nu8_rejects_public_checkpoints_from_all_config_sources() {
+    use zebra_chain::block::Hash;
+
     let public = Network::new_default_testnet();
     let (height, hash) = public.checkpoint_list().iter_cloned().nth(1).unwrap();
     let regtest = Network::new_regtest(Default::default());
-    let custom_hash = zebra_chain::block::Hash([1; 32]);
+    let custom_hash = Hash([1; 32]);
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("checkpoints.txt");
     let file = toml::Value::String(path.to_str().unwrap().to_owned());
@@ -498,7 +500,9 @@ fn nu8_rejects_public_checkpoints_from_all_config_sources() {
                 .to_string();
             assert!(error.contains(expected), "{kind}, {checkpoints}: {error}");
         };
-        let inline = |height: Height, hash| format!("[[0, '{genesis}'], [{}, '{hash}']]", height.0);
+        let inline = |height: Height, hash: Hash| {
+            format!("[[0, {:?}], [{}, {:?}]]", genesis.0, height.0, hash.0)
+        };
 
         // The copied public checkpoint is rejected at activation and before it, even with
         // this network's correct genesis supplied in the file or inline list.
@@ -518,7 +522,11 @@ fn nu8_rejects_public_checkpoints_from_all_config_sources() {
         assert_rejected(height, &inline(height.next().unwrap(), hash), PUBLIC_ERROR);
         if kind == "Regtest" {
             let public_genesis = public.genesis_hash();
-            assert_rejected(height, &format!("[[0, '{public_genesis}']]"), GENESIS_ERROR);
+            assert_rejected(
+                height,
+                &format!("[[0, {:?}]]", public_genesis.0),
+                GENESIS_ERROR,
+            );
         }
 
         // Chain-specific files and inline lists are still supported beyond genesis.
