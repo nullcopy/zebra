@@ -48,6 +48,9 @@ impl Node {
         let mut config = config.clone();
         config.network.initial_testnet_peers = peer.into_iter().map(|a| a.to_string()).collect();
         config.state.cache_dir = state_dir.to_owned();
+        // Keep endpoint discovery without filling child pipes during RPC-driven mining.
+        config.tracing.filter =
+            Some("warn,zebra_network::peer_set::initialize=info,zebra_rpc::server=info".to_owned());
 
         // The log reader blocks; don't use a Tokio worker while waiting for a child.
         tokio::task::spawn_blocking(move || {
@@ -77,7 +80,15 @@ impl Node {
             loop {
                 let info = self.rpc.blockchain_info().await?;
                 last_tip = Some((info.blocks(), info.best_block_hash()));
-                if last_tip == Some((Height(height), hash)) {
+                // An empty state's RPC summary can report the network genesis as
+                // its default tip. Require the block to be readable from state too.
+                if last_tip == Some((Height(height), hash))
+                    && self
+                        .rpc
+                        .get_block(i32::try_from(height)?)
+                        .await
+                        .is_ok_and(|block| block.is_some_and(|block| block.hash() == hash))
+                {
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
