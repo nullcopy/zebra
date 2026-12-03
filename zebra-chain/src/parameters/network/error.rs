@@ -137,6 +137,12 @@ pub enum ParametersBuilderError {
     #[non_exhaustive]
     InsufficientCheckpointCoverage,
 
+    /// The public Testnet checkpoint list reaches the experimental activation.
+    #[cfg(zcash_unstable = "nu8")]
+    #[error("public Testnet checkpoints must end before NU8 activation; configure checkpoints for this chain")]
+    #[non_exhaustive]
+    PublicTestnetCheckpointsAtNu8,
+
     #[error("the NSM reissuance height must be at or after the NU7 activation height")]
     #[non_exhaustive]
     NsmReissuanceHeightBeforeNu7,

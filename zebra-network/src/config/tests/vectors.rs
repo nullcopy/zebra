@@ -429,6 +429,14 @@ fn nu8_configuration_roundtrips_and_isolates_custom_testnet() {
         .unwrap_err()
         .to_string()
         .contains("cannot use default initial peers"));
+    let uses_public_checkpoints = custom_testnet.replace(
+        "[testnet_parameters]\n",
+        "[testnet_parameters]\ncheckpoints = true\n",
+    );
+    assert!(toml::from_str::<Config>(&uses_public_checkpoints)
+        .unwrap_err()
+        .to_string()
+        .contains("public Testnet checkpoints must end before NU8 activation"));
 
     let regtest = format!("network = 'Regtest'\n{ACTIVATIONS}");
     for (source, directory) in [

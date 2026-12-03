@@ -36,7 +36,6 @@ have no crossover. Set an explicit height for accelerated tests, as in the
 [Regtest example](regtest.md#testing-nu7-reissuance).
 Existing private chains that started reissuance at NU7 must explicitly retain
 that height or restart from before activation with the new schedule.
-Public NU7 activation heights remain unset.
 
 Public Mainnet and Testnet use their historical pre-NU6 shortfalls: 36,858,445,520
 and 55,768,414,957 zatoshis respectively. Testnets using public Testnet magic inherit
@@ -65,7 +64,8 @@ Regtest. Omit `NU8` to leave it disabled. Earlier upgrades omitted from the
 schedule follow the usual implicit activation rules: set `NU7` separately to
 run blocks under NU7 before NU8. NU8 is not scheduled on either public network.
 For a configured Testnet, use distinct wire magic, private peers, and checkpoint
-data for that chain.
+data for that chain. The built-in public Testnet checkpoint list, selected with
+`checkpoints = true`, must end before the configured NU8 activation.
 
 ## Usage
 

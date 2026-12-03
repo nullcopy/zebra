@@ -997,6 +997,19 @@ impl ParametersBuilder {
         self.with_checkpoints(ConfiguredCheckpoints::Default(false))
     }
 
+    /// Public Testnet's checkpointed blocks do not follow experimental NU8 rules.
+    #[cfg(zcash_unstable = "nu8")]
+    fn check_nu8_checkpoints(&self) -> Result<(), ParametersBuilderError> {
+        if Arc::ptr_eq(&self.checkpoints, &TESTNET_CHECKPOINT_LIST)
+            && self.activation_heights.iter().any(|(&height, &upgrade)| {
+                upgrade == NetworkUpgrade::Nu8 && height <= self.checkpoints.max_height()
+            })
+        {
+            return Err(ParametersBuilderError::PublicTestnetCheckpointsAtNu8);
+        }
+        Ok(())
+    }
+
     /// Sets the height for this network at which the soft fork that temporarily disables
     /// Orchard transactions will activate.
     pub fn with_temporary_orchard_disabling_soft_fork_height(mut self, height: Height) -> Self {
@@ -1137,6 +1150,9 @@ impl ParametersBuilder {
     /// P2SH or P2PKH addresses.
     pub fn to_network(self) -> Result<Network, ParametersBuilderError> {
         self.check_nsm_reissuance_height()?;
+        #[cfg(zcash_unstable = "nu8")]
+        self.check_nu8_checkpoints()?;
+
         let mut network = self.to_network_unchecked();
         self.validate_halving_interval(&network)?;
 
@@ -1353,6 +1369,8 @@ impl Parameters {
         }
 
         parameters.check_nsm_reissuance_height()?;
+        #[cfg(zcash_unstable = "nu8")]
+        parameters.check_nu8_checkpoints()?;
         check_funding_streams(&parameters.funding_streams)?;
 
         Self {

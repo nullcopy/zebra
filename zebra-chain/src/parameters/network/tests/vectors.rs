@@ -240,6 +240,26 @@ fn nu8_schedule_validates_implicit_nu7_and_upgrade_order() {
     }
 }
 
+#[cfg(zcash_unstable = "nu8")]
+#[test]
+fn public_testnet_checkpoints_can_cover_a_prefix_before_nu8() {
+    let public = Network::new_default_testnet();
+    let last_checkpoint = public.checkpoint_list().max_height();
+    let nu7 = NetworkUpgrade::Nu7.activation_height(&public).unwrap();
+    let nu8 = last_checkpoint.max(nu7).next().unwrap();
+    let network = testnet::Parameters::build()
+        .with_activation_heights(ConfiguredActivationHeights {
+            nu8: Some(nu8.0),
+            ..public.activation_list().into()
+        })
+        .unwrap()
+        .to_network()
+        .unwrap();
+
+    assert_eq!(network.checkpoint_list(), public.checkpoint_list());
+    assert_eq!(NetworkUpgrade::Nu8.activation_height(&network), Some(nu8));
+}
+
 /// Checks that configured testnet names are validated and used correctly.
 #[test]
 fn check_configured_network_name() {
