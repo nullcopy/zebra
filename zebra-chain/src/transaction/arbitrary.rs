@@ -965,6 +965,8 @@ pub fn transaction_to_fake_v5(
     let block_nu = NetworkUpgrade::current(network, height);
 
     match trans.tx_version() {
+        #[cfg(zcash_unstable = "nu8")]
+        TxVersion::V7 => trans.clone(),
         // V5+ already in the right format; just clone
         TxVersion::V5 | TxVersion::V6 => trans.clone(),
         // For V1-V4: build a V5 with the same transparent data
@@ -1006,7 +1008,7 @@ pub fn transaction_to_fake_v5(
                 None,
             );
 
-            Transaction(tx_data.freeze().expect("rebuilt from valid transaction"))
+            Transaction::freeze_test_data(tx_data)
         }
     }
 }

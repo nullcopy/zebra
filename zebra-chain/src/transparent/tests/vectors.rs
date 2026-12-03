@@ -33,7 +33,7 @@ fn build_coinbase_wire(script_sig: &[u8]) -> Vec<u8> {
 }
 
 /// Returns the canonical BIP-34 height-prefix bytes for the given height, computed via the
-/// upstream encoder used by `zcash_transparent::bundle::TxIn::coinbase`.
+/// upstream encoder used by `zcash_primitives::transaction::coinbase::coinbase_input`.
 fn canonical_height_prefix(height: Height) -> Vec<u8> {
     pattern::push_num(i64::from(height.0)).to_bytes()
 }

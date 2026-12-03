@@ -1,6 +1,5 @@
 //! Conversions between Zebra and `zcash_primitives` transaction types.
 
-#[cfg(any(test, feature = "proptest-impl"))]
 use zcash_protocol::value::Zatoshis;
 
 use zcash_primitives::transaction::{self as zp_tx};
@@ -22,25 +21,10 @@ pub fn txin_to_input(
     txin: &zcash_transparent::bundle::TxIn<zcash_transparent::bundle::Authorized>,
 ) -> Result<transparent::Input, SerializationError> {
     if *txin.prevout() == zcash_transparent::bundle::OutPoint::NULL {
-        // Coinbase input: the script_sig contains the encoded height + miner data.
-        //
-        // The genesis coinbase predates BIP-34, so its script has no height prefix and must be
-        // special-cased, exactly as `Input::zcash_deserialize` does. Parsing it as a height push
-        // would otherwise yield a bogus height instead of `Height::MIN`.
-        let script_bytes = txin.script_sig().0 .0.clone();
-        let (height, data) = if script_bytes.as_slice()
-            == crate::transparent::serialize::GENESIS_COINBASE_SCRIPT_SIG
-        {
-            (
-                block::Height::MIN,
-                crate::transparent::serialize::GENESIS_COINBASE_SCRIPT_SIG.to_vec(),
-            )
-        } else {
-            crate::transparent::serialize::parse_coinbase_height(&script_bytes)?
-        };
+        let (height, data) = legacy_coinbase_metadata(&txin.script_sig().0 .0)?;
         Ok(transparent::Input::Coinbase {
             height,
-            data,
+            data: data.to_vec(),
             sequence: txin.sequence(),
         })
     } else {
@@ -54,6 +38,18 @@ pub fn txin_to_input(
             unlock_script: Script::new(&txin.script_sig().0 .0),
             sequence: txin.sequence(),
         })
+    }
+}
+
+/// Validate and unpack the height and miner data encoded in a legacy coinbase script.
+pub(crate) fn legacy_coinbase_metadata(
+    script: &[u8],
+) -> Result<(block::Height, &[u8]), SerializationError> {
+    // The genesis coinbase predates the canonical height push and has no height prefix.
+    if script == transparent::serialize::GENESIS_COINBASE_SCRIPT_SIG {
+        Ok((block::Height::MIN, script))
+    } else {
+        transparent::serialize::parse_coinbase_height(script)
     }
 }
 
@@ -99,10 +95,9 @@ pub fn input_to_txin(
 // ── Transparent Output ───────────────────────────────────────────────
 
 /// Convert a librustzcash `TxOut` into a Zebra `transparent::Output`.
-pub fn txout_to_output(txout: &zcash_transparent::bundle::TxOut) -> transparent::Output {
-    let value_u64: u64 = txout.value().into();
+pub fn txout_to_output(txout: &zcash_transparent::bundle::TxOut<Zatoshis>) -> transparent::Output {
     transparent::Output {
-        value: Amount::try_from(value_u64 as i64)
+        value: Amount::try_from(u64::from(txout.value()))
             .expect("librustzcash Zatoshis is always a valid non-negative Amount"),
         lock_script: Script::new(&txout.script_pubkey().0 .0),
     }
@@ -110,7 +105,7 @@ pub fn txout_to_output(txout: &zcash_transparent::bundle::TxOut) -> transparent:
 
 /// Convert a Zebra `transparent::Output` into a librustzcash `TxOut`.
 #[cfg(any(test, feature = "proptest-impl"))]
-pub fn output_to_txout(output: &transparent::Output) -> zcash_transparent::bundle::TxOut {
+pub fn output_to_txout(output: &transparent::Output) -> zcash_transparent::bundle::TxOut<Zatoshis> {
     let zatoshis = Zatoshis::from_nonnegative_i64(output.value.into())
         .expect("Zebra Amount<NonNegative> is always a valid Zatoshis");
     zcash_transparent::bundle::TxOut::new(
@@ -263,7 +258,8 @@ pub fn sprout_joinsplit_key_proof_and_ciphertexts(
 // ── Rebuilding transaction data ──────────────────────────────────────
 
 /// The transparent bundle of an authorized transaction.
-type TransparentBundle = zcash_transparent::bundle::Bundle<zcash_transparent::bundle::Authorized>;
+pub(super) type TransparentBundle =
+    zcash_transparent::bundle::Bundle<zcash_transparent::bundle::Authorized, Zatoshis>;
 
 /// The Sapling bundle of an authorized transaction.
 type SaplingBundle =
@@ -274,17 +270,17 @@ type SaplingBundle =
 type OrchardBundle =
     orchard::Bundle<orchard::bundle::Authorized, zcash_protocol::value::ZatBalance>;
 
-/// Builds [`TransactionData`] from its parts, routing v6 transactions through
+/// Builds legacy [`TransactionData`] from its parts, routing v6 transactions through
 /// [`TransactionData::from_parts_v6`].
 ///
-/// Use this instead of [`TransactionData::from_parts`] whenever an existing transaction is being
+/// Use this instead of [`TransactionData::from_parts`] whenever an existing legacy transaction is being
 /// rebuilt. `from_parts` hard-codes `ironwood_bundle: None`, so rebuilding a v6 transaction
 /// through it silently drops the Ironwood bundle. That changes the transaction ID, and if the
 /// result reaches the verifier it also skips the Ironwood proof check, because the verifier only
 /// queues that check when the bundle is present.
 ///
 /// Taking `ironwood_bundle` as a required argument is the point: the compiler will not let a
-/// caller forget to carry it across. This is the only place the version dispatch is made.
+/// caller forget to carry it across. V7 callers must retain the full transaction data.
 ///
 /// [`TransactionData`]: zcash_primitives::transaction::TransactionData
 /// [`TransactionData::from_parts`]: zcash_primitives::transaction::TransactionData::from_parts
@@ -301,6 +297,13 @@ pub(crate) fn transaction_data_from_parts(
     orchard_bundle: Option<OrchardBundle>,
     ironwood_bundle: Option<OrchardBundle>,
 ) -> zp_tx::TransactionData<zp_tx::Authorized> {
+    #[cfg(zcash_unstable = "nu8")]
+    assert_ne!(
+        version,
+        zp_tx::TxVersion::V7,
+        "V7 requires its value pool deltas and coinbase bundle"
+    );
+
     if version == zp_tx::TxVersion::V6 {
         // v6 has no Sprout component, so `sprout_bundle` is intentionally dropped here.
         zp_tx::TransactionData::from_parts_v6(
@@ -329,4 +332,52 @@ pub(crate) fn transaction_data_from_parts(
             orchard_bundle,
         )
     }
+}
+
+/// Rebuilds a test transaction with edited fields while preserving the rest of its data.
+#[cfg(any(test, feature = "proptest-impl"))]
+pub(super) fn rebuild_test_data(
+    source: &zp_tx::TransactionData<zp_tx::Authorized>,
+    branch_id: zcash_protocol::consensus::BranchId,
+    expiry_height: zcash_protocol::consensus::BlockHeight,
+    transparent_bundle: Option<TransparentBundle>,
+    orchard_bundle: Option<OrchardBundle>,
+) -> zp_tx::TransactionData<zp_tx::Authorized> {
+    #[cfg(zcash_unstable = "nu8")]
+    if source.version() == zp_tx::TxVersion::V7 {
+        return zp_tx::TransactionData::from_parts_with_value_pool_deltas(
+            source.version(),
+            branch_id,
+            if transparent_bundle
+                .as_ref()
+                .is_some_and(|bundle| !bundle.vin.is_empty())
+            {
+                source.lock_time()
+            } else {
+                0
+            },
+            expiry_height,
+            source.value_pool_deltas().clone(),
+            transparent_bundle,
+            source.sprout_bundle().cloned(),
+            source.sapling_bundle().cloned(),
+            orchard_bundle,
+            source.ironwood_bundle().cloned(),
+            source.coinbase_bundle().cloned(),
+            source.uninterpreted_effect_bundles().clone(),
+            source.uninterpreted_auth_bundles().clone(),
+        )
+        .expect("the edited test fields must fit the V7 slots of the source transaction");
+    }
+    transaction_data_from_parts(
+        source.version(),
+        branch_id,
+        source.lock_time(),
+        expiry_height,
+        transparent_bundle,
+        source.sprout_bundle().cloned(),
+        source.sapling_bundle().cloned(),
+        orchard_bundle,
+        source.ironwood_bundle().cloned(),
+    )
 }

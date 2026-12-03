@@ -3,8 +3,8 @@
 use std::io;
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use zcash_primitives::transaction::coinbase::{MAX_COINBASE_SCRIPT_LEN, MIN_COINBASE_SCRIPT_LEN};
 use zcash_script::{opcode::Evaluable, pattern};
-use zcash_transparent::coinbase::{MAX_COINBASE_SCRIPT_LEN, MIN_COINBASE_SCRIPT_LEN};
 
 use crate::{
     block::Height,
@@ -55,12 +55,12 @@ pub const GENESIS_COINBASE_SCRIPT_SIG: [u8; 77] = [
 /// Rather than parsing the height bytes ourselves, we read a candidate height directly off the
 /// wire (using the prefix shape to locate the bytes), then re-encode it via
 /// [`zcash_script::pattern::push_num`] — the same primitive used by
-/// [`zcash_transparent::bundle::TxIn::coinbase`] to build coinbase inputs — and require byte-exact
+/// [`zcash_primitives::transaction::coinbase::coinbase_input`] to build coinbase inputs — and require byte-exact
 /// equality. Any non-canonical input (wrong shape, non-minimal length, oversize, negative,
 /// signed-bit games) fails this check.
 pub(crate) fn parse_coinbase_height(
     script_sig: &[u8],
-) -> Result<(Height, Vec<u8>), SerializationError> {
+) -> Result<(Height, &[u8]), SerializationError> {
     let parse_err = SerializationError::Parse;
 
     // Length bound from the doc comment above; `zcash_transparent::TxIn::read` doesn't enforce it.
@@ -104,7 +104,7 @@ pub(crate) fn parse_coinbase_height(
     let height =
         Height::try_from(h).map_err(|_| parse_err("Coinbase height exceeds Height::MAX"))?;
 
-    Ok((height, script_sig[len..].to_vec()))
+    Ok((height, &script_sig[len..]))
 }
 
 impl ZcashSerialize for OutPoint {
@@ -217,14 +217,14 @@ impl ZcashDeserialize for Input {
             let script_sig = zcash_deserialize_bytes_external_count(len, &mut reader)?;
 
             let (height, data) = if script_sig.as_slice() == GENESIS_COINBASE_SCRIPT_SIG {
-                (Height::MIN, GENESIS_COINBASE_SCRIPT_SIG.to_vec())
+                (Height::MIN, script_sig.as_slice())
             } else {
                 parse_coinbase_height(&script_sig)?
             };
 
             Ok(Input::Coinbase {
                 height,
-                data,
+                data: data.to_vec(),
                 sequence: reader.read_u32::<LittleEndian>()?,
             })
         } else {
