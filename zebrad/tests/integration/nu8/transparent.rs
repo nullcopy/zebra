@@ -317,7 +317,7 @@ async fn assert_rejected(
 }
 
 async fn wait_for_mempool(rpc: &RpcRequestClient, expected: &[String]) -> Result<()> {
-    let mut last = Vec::new();
+    let mut last: Vec<String> = Vec::new();
     tokio::time::timeout(SYNC_TIMEOUT, async {
         loop {
             last = rpc
