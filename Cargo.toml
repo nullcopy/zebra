@@ -14,6 +14,7 @@ members = [
         "tower-fallback",
         "zebra-fuzz/fuzz",
 ]
+exclude = ["vendor/zcash_script"]
 
 # Keep fuzz-only features out of ordinary node builds. CI selects the full
 # workspace explicitly, while cargo-fuzz selects its own manifest.
@@ -194,6 +195,10 @@ zcash_note_encryption = "0.5.1"
 zcash_script = "0.6.1"
 config = { version = "0.15.14", default-features = false, features = ["toml"] }
 which = "8.0.0"
+
+[patch.crates-io]
+# Use the same ZIP 248-capable interpreter for Zebra and the SDK.
+zcash_script = { path = "vendor/zcash_script" }
 
 [workspace.metadata.release]
 
