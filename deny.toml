@@ -174,7 +174,11 @@ required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
 # List of URLs for allowed Git repositories.
-allow-git = []
+allow-git = [
+    "https://github.com/zcash/librustzcash",
+    "https://github.com/zcash/orchard",
+    "https://github.com/zcash/sapling-crypto",
+]
 
 [sources.allow-org]
 github = [
