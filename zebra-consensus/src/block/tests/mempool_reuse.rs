@@ -346,6 +346,167 @@ fn assert_dispatches(calls: &Calls, non_coinbase: usize) {
     assert_eq!(calls.await_utxo.load(Ordering::SeqCst), non_coinbase);
 }
 
+#[cfg(zcash_unstable = "nu8")]
+#[tokio::test]
+async fn mixed_nu8_block_checks_gross_fees_with_and_without_mempool_reuse() {
+    use std::collections::HashMap;
+
+    use zebra_chain::{
+        block::tests::generate::transparent_v7_coinbase,
+        parameters::{
+            subsidy::{block_subsidy, CoinbaseTransactionError},
+            testnet::RegtestParameters,
+        },
+    };
+
+    let _init_guard = zebra_test::init();
+    let height = Height(3);
+    let network = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu7: Some(1),
+            nu8: Some(2),
+            ..Default::default()
+        },
+        nsm_reissuance_height: Some(Height(100)),
+        ..Default::default()
+    });
+    let fee = FEE + 1;
+    let fees = fee * 3;
+    let output = p2sh(op_1_hash());
+    let prevout = transparent::Output::new(
+        (output.value() + Amount::try_from(fee).unwrap()).unwrap(),
+        output.lock_script.clone(),
+    );
+    let outpoint = |index| transparent::OutPoint {
+        hash: [8; 32].into(),
+        index,
+    };
+    let input = |index| transparent::Input::PrevOut {
+        outpoint: outpoint(index),
+        unlock_script: transparent::Script::new(PUSH_OP_1),
+        sequence: u32::MAX,
+    };
+    let spends = [
+        Transaction::test_v5(
+            NetworkUpgrade::Nu8,
+            vec![input(0)],
+            vec![output.clone()],
+            LockTime::unlocked(),
+            height,
+        ),
+        Transaction::test_v6(
+            NetworkUpgrade::Nu8,
+            vec![input(1)],
+            vec![output.clone()],
+            LockTime::unlocked(),
+            height,
+        ),
+        Transaction::test_v7(
+            vec![input(2)],
+            vec![output],
+            LockTime::unlocked(),
+            height,
+            fee.try_into().unwrap(),
+        ),
+    ]
+    .map(Arc::new);
+
+    // Both verifiers see the same exact prior UTXOs. The contextual state
+    // stub records whether semantic verification allowed the block to proceed.
+    let utxos = (0..3)
+        .map(|i| {
+            (
+                outpoint(i),
+                transparent::Utxo::new(prevout.clone(), Height(1), false),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let state = BoxCloneService::new(service_fn(move |request| {
+        ready(Ok(match request {
+            zs::Request::KnownBlock(_) => zs::Response::KnownBlock(None),
+            zs::Request::MiningCandidate(_) => zs::Response::MiningCandidate(None),
+            zs::Request::AwaitUtxo(outpoint) => zs::Response::Utxo(utxos[&outpoint].clone()),
+            zs::Request::UnspentBestChainUtxo(outpoint) => {
+                zs::Response::UnspentBestChainUtxo(utxos.get(&outpoint).cloned())
+            }
+            zs::Request::CheckBestChainTipNullifiersAndAnchors(_) => {
+                zs::Response::ValidBestChainTipNullifiersAndAnchors
+            }
+            zs::Request::CommitSemanticallyVerifiedBlock(block) => {
+                zs::Response::Committed(block.hash)
+            }
+            _ => panic!("unexpected state request: {request:?}"),
+        }))
+    }));
+    let verifier = transaction::MempoolTxVerifier::new_for_tests(&network, state.clone());
+    let mut entries = Vec::new();
+    for spend in &spends {
+        let mut entry = verifier
+            .clone()
+            .oneshot(transaction::MempoolRequest {
+                transaction: spend.clone().into(),
+                height,
+            })
+            .await
+            .unwrap()
+            .transaction;
+        assert_eq!(u64::from(entry.miner_fee), fee);
+        entry.height = Some((height - 1).unwrap());
+        entries.push(entry);
+    }
+
+    let genesis = block::genesis::regtest_genesis_block();
+    let subsidy = block_subsidy(height, &network).unwrap();
+    for (encoded, valid) in [(fees, true), (fees - 1, false)] {
+        let coinbase = transparent_v7_coinbase(height, subsidy.into(), 0, encoded);
+        let transactions = std::iter::once(Arc::new(coinbase))
+            .chain(spends.iter().cloned())
+            .collect::<Vec<_>>();
+        let mut header = *genesis.header;
+        header.previous_block_hash = genesis.hash();
+        header.merkle_root = transactions.iter().map(|tx| tx.hash()).collect();
+        let block = Arc::new(Block {
+            header: Arc::new(header),
+            transactions,
+        });
+
+        for reuse in [false, true] {
+            let mut harness = Harness::new(&network, state.clone());
+            if reuse {
+                harness = harness.with_mempool(mempool(&block, entries.clone()));
+            }
+            let result = harness.verify(block.clone()).await;
+            if valid {
+                assert_eq!(result.unwrap(), block.hash());
+            } else {
+                let expected = CoinbaseTransactionError::CoinbaseFeeMismatch {
+                    encoded: i64::try_from(encoded).unwrap(),
+                    expected: i64::try_from(fees).unwrap(),
+                };
+                assert!(
+                    matches!(
+                        result,
+                        Err(VerifyBlockError::Block {
+                            source: BlockError::Other(ref message),
+                        }) if message == &expected.to_string()
+                    ),
+                    "{result:?}"
+                );
+            }
+            let fresh_spends = if reuse { 0 } else { spends.len() };
+            assert_dispatches(&harness.calls, fresh_spends);
+            assert_eq!(
+                harness.calls.await_utxo.load(Ordering::SeqCst),
+                fresh_spends
+            );
+            assert_eq!(
+                harness.calls.commits.load(Ordering::SeqCst),
+                usize::from(valid)
+            );
+        }
+    }
+}
+
 /// The block verifier takes the mempool's verification of a transaction with the mempool's
 /// authorizing data, whether the block has the mempool's transaction object, as a block rebuilt
 /// from a compact announcement does, or a copy with the same bytes.
