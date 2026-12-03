@@ -7,7 +7,7 @@ use tempfile::TempDir;
 use zebra_chain::{
     block::{self, Block, Height},
     parameters::{
-        testnet::{ConfiguredActivationHeights, RegtestParameters},
+        testnet::{ConfiguredActivationHeights, ConfiguredCheckpoints, RegtestParameters},
         Network, NetworkUpgrade,
     },
     serialization::{ZcashDeserializeInto, ZcashSerialize},
@@ -237,6 +237,13 @@ async fn regtest() -> Result<()> {
 }
 
 fn regtest_config(allow_unshielded_coinbase_spends: bool) -> Result<ZebradConfig> {
+    regtest_config_with_checkpoints(allow_unshielded_coinbase_spends, None)
+}
+
+fn regtest_config_with_checkpoints(
+    allow_unshielded_coinbase_spends: bool,
+    checkpoints: Option<ConfiguredCheckpoints>,
+) -> Result<ZebradConfig> {
     let network = Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             canopy: Some(1),
@@ -250,6 +257,7 @@ fn regtest_config(allow_unshielded_coinbase_spends: bool) -> Result<ZebradConfig
             ..Default::default()
         },
         should_allow_unshielded_coinbase_spends: Some(allow_unshielded_coinbase_spends),
+        checkpoints,
         ..Default::default()
     });
     let mut config = os_assigned_rpc_port_config(false, &network)?;
@@ -310,9 +318,21 @@ async fn two_node_activation(config: ZebradConfig, genesis: Option<Block>) -> Re
     b.assert_block(ACTIVATION, b_activation).await?;
 
     // A restores its winning branch from disk, then dials the still-running B.
+    // Regtest lists B's valid but different NU8 blocks as checkpoints. They must
+    // not reject A's stored chain, because they are outside the sync checkpoint range.
+    let restart_config = if network.is_regtest() {
+        let checkpoints = ConfiguredCheckpoints::HeightsAndHashes(vec![
+            (Height(0), network.genesis_hash()),
+            (Height(ACTIVATION), b_activation),
+            (Height(ACTIVATION + 1), b_tip),
+        ]);
+        regtest_config_with_checkpoints(false, Some(checkpoints))?
+    } else {
+        config.clone()
+    };
     // B must replace blocks starting at activation without being restarted or fed blocks by RPC.
     a.stop()?;
-    let a = Node::start(&config, a_state.path(), Some(b.p2p)).await?;
+    let a = Node::start(&restart_config, a_state.path(), Some(b.p2p)).await?;
     a.wait_for_tip(ACTIVATION + 2, a_tip).await?;
     a.wait_for_peer().await?;
     b.wait_for_tip(ACTIVATION + 2, a_tip).await?;

@@ -18,8 +18,10 @@ use zebra_test::transcript::{ExpectedTranscriptError, Transcript};
 use super::*;
 
 #[cfg(zcash_unstable = "nu8")]
-#[test]
-fn checkpoint_sync_stops_before_nu8() {
+#[tokio::test]
+async fn checkpoint_sync_and_startup_audit_stop_before_nu8() {
+    use std::sync::Mutex;
+
     use zebra_chain::parameters::testnet::{
         ConfiguredActivationHeights, ConfiguredCheckpoints, Parameters, RegtestParameters,
     };
@@ -63,6 +65,38 @@ fn checkpoint_sync_stops_before_nu8() {
         &network,
     );
     assert_eq!(max, Height(2));
+
+    for checkpoint_sync in [true, false] {
+        let audited = Arc::new(Mutex::new(Vec::new()));
+        let state = tower::service_fn({
+            let audited = audited.clone();
+            move |request| {
+                let response = match request {
+                    zs::Request::Tip => zs::Response::Tip(Some((Height(6), block::Hash([9; 32])))),
+                    zs::Request::BestChainBlockHash(height) => {
+                        audited.lock().unwrap().push(height);
+                        let hash = match height.0 {
+                            0 => genesis,
+                            2 => block::Hash([2; 32]),
+                            4 => block::Hash([4; 32]),
+                            // State follows a different chain at and after NU8.
+                            _ => block::Hash([9; 32]),
+                        };
+                        zs::Response::BlockHash(Some(hash))
+                    }
+                    _ => panic!("unexpected state request: {request:?}"),
+                };
+                std::future::ready(Ok::<_, BoxError>(response))
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(120), async {
+            let (_, _, handles, _) = init_test(Config { checkpoint_sync }, &network, state).await;
+            handles.state_checkpoint_verify_handle.await.unwrap();
+        })
+        .await
+        .expect("startup checkpoint audit must finish");
+        assert_eq!(*audited.lock().unwrap(), [Height(0), Height(2), Height(4)]);
+    }
 
     let error = Parameters::new_regtest(params(vec![5, 6])).unwrap_err();
     assert!(error
