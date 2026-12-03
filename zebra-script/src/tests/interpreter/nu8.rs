@@ -104,10 +104,13 @@ fn multisig_checks_candidates_skipped_after_an_early_failure() {
     // The top signature is empty and fails against the first key. There are then fewer keys
     // than signatures, so the other candidate is never passed to the signature checker.
     let unlock = |candidate: &[u8]| [&[OP_0][..], candidate, &[OP_0]].concat();
-    let (signature, _) = signature_and_key(0x81);
-    let non_all = unlock(&signature);
-    assert_eq!(eval(V6, &non_all, &lock), Ok(true));
-    assert_not_all(eval(V7, &non_all, &lock), ComponentType::PubKey);
+    let (well_formed, _) = signature_and_key(0x81);
+    let malformed = push(&[0x81]);
+    for candidate in [well_formed, malformed] {
+        let non_all = unlock(&candidate);
+        assert_eq!(eval(V6, &non_all, &lock), Ok(true));
+        assert_not_all(eval(V7, &non_all, &lock), ComponentType::PubKey);
+    }
     assert_eq!(eval(V7, &unlock(&push(&[0x01])), &lock), Ok(true));
     assert_eq!(eval(V7, &unlock(&[OP_0]), &lock), Ok(true));
 }
