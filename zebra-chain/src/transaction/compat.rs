@@ -2,7 +2,8 @@
 
 use zcash_protocol::value::Zatoshis;
 
-use zcash_primitives::transaction::{self as zp_tx};
+#[cfg(any(test, feature = "proptest-impl"))]
+use zcash_primitives::transaction as zp_tx;
 
 use crate::{
     amount::Amount,
@@ -258,15 +259,18 @@ pub fn sprout_joinsplit_key_proof_and_ciphertexts(
 // ── Rebuilding transaction data ──────────────────────────────────────
 
 /// The transparent bundle of an authorized transaction.
+#[cfg(any(test, feature = "proptest-impl"))]
 pub(super) type TransparentBundle =
     zcash_transparent::bundle::Bundle<zcash_transparent::bundle::Authorized, Zatoshis>;
 
 /// The Sapling bundle of an authorized transaction.
+#[cfg(any(test, feature = "proptest-impl"))]
 type SaplingBundle =
     sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, zcash_protocol::value::ZatBalance>;
 
 /// An Orchard-shaped bundle of an authorized transaction, used by both the Orchard and
 /// Ironwood pools.
+#[cfg(any(test, feature = "proptest-impl"))]
 type OrchardBundle =
     orchard::Bundle<orchard::bundle::Authorized, zcash_protocol::value::ZatBalance>;
 
@@ -286,7 +290,8 @@ type OrchardBundle =
 /// [`TransactionData::from_parts`]: zcash_primitives::transaction::TransactionData::from_parts
 /// [`TransactionData::from_parts_v6`]: zcash_primitives::transaction::TransactionData::from_parts_v6
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn transaction_data_from_parts(
+#[cfg(any(test, feature = "proptest-impl"))]
+fn transaction_data_from_parts(
     version: zp_tx::TxVersion,
     branch_id: zcash_protocol::consensus::BranchId,
     lock_time: u32,

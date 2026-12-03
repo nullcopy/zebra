@@ -259,16 +259,18 @@ impl Transaction {
     /// A V7 coinbase can encode heights greater than [`block::Height::MAX`].
     /// Its `coinbase_bundle().block_height()` retains the full wire value.
     pub fn coinbase_height(&self) -> Option<block::Height> {
-        if let Some(bundle) = self.coinbase_bundle() {
-            return block::Height::try_from(bundle.block_height()).ok();
+        #[cfg(zcash_unstable = "nu8")]
+        if self.tx_version() == TxVersion::V7 {
+            return block::Height::try_from(self.coinbase_bundle()?.block_height()).ok();
         }
         self.legacy_coinbase_metadata().map(|(height, _)| height)
     }
 
     /// Returns the miner-chosen data of a coinbase (without the legacy height prefix).
     pub fn coinbase_data(&self) -> Option<&[u8]> {
-        if let Some(bundle) = self.coinbase_bundle() {
-            return Some(bundle.coinbase_data());
+        #[cfg(zcash_unstable = "nu8")]
+        if self.tx_version() == TxVersion::V7 {
+            return Some(self.coinbase_bundle()?.coinbase_data());
         }
         self.legacy_coinbase_metadata().map(|(_, data)| data)
     }
@@ -956,10 +958,8 @@ fn deserialize_and_check<R: std::io::Read>(
     // Limit to MAX_BLOCK_BYTES: a transaction larger than a block is always invalid.
     let mut limited = reader.take(crate::block::MAX_BLOCK_BYTES);
 
-    // Only V4 transactions need their bytes recorded, for the `valueBalanceSapling` check
-    // below. Reading the 4-byte header up front and putting it back lets every other
-    // version parse without copying the transaction a second time, which matters during
-    // the initial block download.
+    // Only V4 needs its bytes recorded, to classify a `valueBalanceSapling` error.
+    // Reading the header up front lets other versions parse directly from the reader.
     let mut header = [0u8; 4];
     limited.read_exact(&mut header)?;
     let header_value = u32::from_le_bytes(header);
@@ -977,15 +977,33 @@ fn deserialize_and_check<R: std::io::Read>(
         return Transaction::from_supported(inner);
     }
 
-    let (inner, raw_bytes) = if header_value == TxVersion::V4.header() {
+    let inner = if header_value == TxVersion::V4.header() {
         let mut recording = RecordingReader::new(with_header);
-        let inner = zp_tx::Transaction::read(&mut recording, branch_id)?;
-        (inner, recording.into_recorded())
+        match zp_tx::Transaction::read(&mut recording, branch_id) {
+            Ok(inner) => inner,
+            Err(error) => {
+                // The SDK rejects a nonzero empty Sapling balance during typed
+                // conversion. Inspect the recorded wire data to preserve Zebra's
+                // specific error without matching SDK error strings or wire offsets.
+                let bad_sapling_balance =
+                    zp_tx::bytes::TransactionBytes::read(recording.into_recorded().as_slice())
+                        .ok()
+                        .as_ref()
+                        .and_then(|tx| tx.body().as_legacy())
+                        .and_then(|body| body.sapling())
+                        .is_some_and(|bundle| {
+                            bundle.is_empty()
+                                && ZatBalance::from_i64(bundle.value_balance())
+                                    .is_ok_and(|balance| balance != ZatBalance::zero())
+                        });
+                if bad_sapling_balance {
+                    return Err(SerializationError::BadTransactionBalance);
+                }
+                return Err(error.into());
+            }
+        }
     } else {
-        (
-            zp_tx::Transaction::read(with_header, branch_id)?,
-            Vec::new(),
-        )
+        zp_tx::Transaction::read(with_header, branch_id)?
     };
 
     // # Consensus
@@ -1050,87 +1068,7 @@ fn deserialize_and_check<R: std::io::Read>(
         ));
     }
 
-    // # Consensus
-    //
-    // > [Sapling onward] If effectiveVersion < 5 and nSpendsSapling + nOutputsSapling > 0,
-    // > then valueBalanceSapling MUST be 0.
-    //
-    // <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
-    //
-    // `zcash_primitives` reads `valueBalanceSapling` but discards it when there are no
-    // Sapling spends or outputs, so the value is not recoverable from the parsed
-    // transaction and has to be read back out of the bytes that were consumed.
-    if inner.version() == TxVersion::V4 && inner.sapling_bundle().is_none() {
-        if let Some(value_balance) = v4_empty_sapling_value_balance(&raw_bytes, &inner) {
-            if value_balance != 0 {
-                return Err(crate::serialization::SerializationError::BadTransactionBalance);
-            }
-        }
-    }
-
     Transaction::from_supported(inner)
-}
-
-/// Reads the `valueBalanceSapling` field of a V4 transaction that has no Sapling spends or
-/// outputs, from the bytes that were consumed while parsing it.
-///
-/// Returns `None` if the bytes do not have the expected shape, in which case the caller should
-/// not treat the transaction as having a bad balance — a malformed encoding would already have
-/// failed to parse.
-///
-/// # Layout
-///
-/// The caller has established that the Sapling bundle is empty, which on the wire means
-/// `nSpendsSapling` and `nOutputsSapling` are both the single byte `0x00`, and that no
-/// `bindingSigSapling` follows. So the tail of a V4 transaction is:
-///
-/// ```text
-/// .. | valueBalanceSapling (8) | 0x00 | 0x00 | nJoinSplit | vJoinSplit.. | [pubkey | sig]
-/// ```
-///
-/// Locating the field from the end of the transaction avoids re-parsing the variable-length
-/// transparent inputs and outputs that precede it.
-fn v4_empty_sapling_value_balance(raw_bytes: &[u8], inner: &zp_tx::Transaction) -> Option<i64> {
-    /// The serialized size of one V4 JoinSplit description, which always carries a Groth16
-    /// proof: two 8-byte values, nine 32-byte fields, the proof, and two note ciphertexts.
-    const V4_JOINSPLIT_SIZE: usize = (2 * 8) + (9 * 32) + 192 + (2 * 601);
-
-    /// `joinSplitPubKey` and `joinSplitSig`, present only when there is at least one JoinSplit.
-    const JOINSPLIT_AUTH_SIZE: usize = 32 + 64;
-
-    let joinsplit_count = inner
-        .sprout_bundle()
-        .map_or(0, |bundle| bundle.joinsplits.len());
-
-    // The CompactSize encoding of the JoinSplit count.
-    let count_size: usize = match joinsplit_count {
-        0..=252 => 1,
-        253..=0xFFFF => 3,
-        0x1_0000..=0xFFFF_FFFF => 5,
-        _ => 9,
-    };
-
-    let mut sprout_size =
-        count_size.checked_add(joinsplit_count.checked_mul(V4_JOINSPLIT_SIZE)?)?;
-    if joinsplit_count > 0 {
-        sprout_size = sprout_size.checked_add(JOINSPLIT_AUTH_SIZE)?;
-    }
-
-    // Step back over the Sprout section and the two zero Sapling counts.
-    let counts_start = raw_bytes.len().checked_sub(sprout_size)?.checked_sub(2)?;
-    let value_balance_start = counts_start.checked_sub(8)?;
-
-    // Confirm the offsets landed where expected before trusting the field.
-    if raw_bytes.get(counts_start..counts_start + 2)? != [0x00, 0x00] {
-        return None;
-    }
-
-    let field: [u8; 8] = raw_bytes
-        .get(value_balance_start..counts_start)?
-        .try_into()
-        .ok()?;
-
-    Some(i64::from_le_bytes(field))
 }
 
 /// An `io::Read` wrapper that records every byte consumed, for post-parse validation.
