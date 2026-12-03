@@ -12,6 +12,7 @@ use std::{io, sync::Arc};
 
 use thiserror::Error;
 
+use zcash_primitives::transaction::TxVersion;
 use zcash_script::{
     interpreter::{CallbackTransactionSignatureChecker, Flags},
     opcode::PossiblyBad,
@@ -27,10 +28,10 @@ use zebra_chain::{
 };
 
 /// Returns the consensus script rules for the transaction format.
-fn script_flags(_transaction_version: u32) -> Flags {
+fn script_flags(_transaction_version: TxVersion) -> Flags {
     let base = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
     #[cfg(zcash_unstable = "nu8")]
-    if _transaction_version == 7 {
+    if _transaction_version == TxVersion::V7 {
         return base | Flags::SigHashAllOnly;
     }
     base
@@ -199,7 +200,7 @@ impl CachedFfiTransaction {
         }
         writer.write_all(&u32::from(branch_id).to_le_bytes())?;
         writer.write_all(
-            &script_flags(self.transaction.version())
+            &script_flags(self.transaction.tx_version())
                 .bits()
                 .to_le_bytes(),
         )?;
@@ -244,7 +245,7 @@ impl CachedFfiTransaction {
         } = previous_output;
         let script_pub_key: &[u8] = lock_script.as_raw_bytes();
 
-        let flags = script_flags(self.transaction.version());
+        let flags = script_flags(self.transaction.tx_version());
 
         let lock_time = self.transaction.raw_lock_time();
         let txin = self.vin().get(input_index).ok_or(Error::TxIndex)?;
