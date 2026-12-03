@@ -283,6 +283,12 @@ insta = { workspace = true, features = ["json", "redactions"] }
 criterion = { workspace = true, features = ["html_reports"] }
 strum = { workspace = true }
 
+# Build signed transactions for the experimental NU8 node acceptance tests.
+secp256k1 = { workspace = true }
+zcash_primitives = { workspace = true, features = ["transparent-inputs"] }
+zcash_protocol = { workspace = true }
+zcash_transparent = { workspace = true, features = ["transparent-inputs"] }
+
 # zebra-rpc needs the preserve_order feature, it also makes test results more stable
 serde_json = { workspace = true, features = ["preserve_order"] }
 
