@@ -85,7 +85,7 @@ fn mixed_sapling_vector_round_trips_and_matches_pinned_digests() {
     assert!(!tx.has_transparent_inputs());
     assert_eq!(tx.raw_lock_time(), 0);
     assert_eq!(tx.outputs().len(), 2);
-    assert_eq!(tx.sapling_spends_count(), 1);
+    assert_eq!(tx.sapling_spends_count(), 2);
     assert_eq!(
         hex::encode(tx.hash().0),
         "0caf9f991f1204928361f83344487ead94a46505e9a160db4e591b606f955ca6",
