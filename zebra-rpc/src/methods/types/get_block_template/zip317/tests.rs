@@ -19,6 +19,32 @@ use crate::methods::types::{get_block_template::MinerParams, transaction::Transa
 use super::{max_transaction_count_size, select_mempool_transactions};
 
 #[test]
+fn propagates_a_malformed_sizing_coinbase() {
+    use zebra_chain::serialization::SerializationError;
+
+    let network = Network::Mainnet;
+    let height = Height(1_000_000);
+    let miner = MinerParams::from(Address::from(TransparentAddress::PublicKeyHash([0x7e; 20])));
+    let mut coinbase = TransactionTemplate::new_coinbase(&network, height, &miner, Amount::zero())
+        .expect("valid sizing coinbase");
+    coinbase.data = Vec::new().into();
+
+    let cache = super::CoinbaseCache::default();
+    cache.store(height, Amount::zero(), None, coinbase);
+    let error = select_mempool_transactions(
+        &network,
+        height,
+        &miner,
+        vec![],
+        TransactionDependencies::default(),
+        Some(&cache),
+        None,
+    )
+    .unwrap_err();
+    assert!(error.is::<SerializationError>());
+}
+
+#[test]
 fn excludes_tx_with_unselected_dependencies() {
     let network = Network::Mainnet;
     let mut mempool_tx_deps = TransactionDependencies::default();

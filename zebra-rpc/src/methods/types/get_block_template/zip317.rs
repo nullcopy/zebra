@@ -20,7 +20,7 @@ use zebra_chain::{
         MIN_TRANSPARENT_TX_SIZE,
     },
 };
-use zebra_consensus::{error::TransactionError, ShieldedActionCounts, MAX_BLOCK_SIGOPS};
+use zebra_consensus::{BoxError, ShieldedActionCounts, MAX_BLOCK_SIGOPS};
 use zebra_node_services::mempool::TransactionDependencies;
 
 use super::CoinbaseCache;
@@ -61,7 +61,7 @@ pub fn select_mempool_transactions(
     mempool_tx_deps: TransactionDependencies,
     coinbase_cache: Option<&CoinbaseCache>,
     parent_nsm_value_balance: Option<Amount<NonNegative>>,
-) -> Result<Vec<SelectedMempoolTx>, TransactionError> {
+) -> Result<Vec<SelectedMempoolTx>, BoxError> {
     if let Some(cache) = coinbase_cache {
         cache.select(height, parent_nsm_value_balance);
     }
@@ -107,7 +107,7 @@ pub fn select_mempool_transactions(
     let mut selected_txs = Vec::new();
 
     // Set up limit tracking
-    let mut remaining_block_bytes: usize = MAX_BLOCK_BYTES.try_into().expect("fits in memory");
+    let mut remaining_block_bytes = usize::try_from(MAX_BLOCK_BYTES)?;
     let mut remaining_block_sigops = MAX_BLOCK_SIGOPS;
     let mut remaining_block_unpaid_actions: u32 = BLOCK_UNPAID_ACTION_LIMIT;
     let mut remaining_shielded = ShieldedBudget::new(net, height);
@@ -137,11 +137,7 @@ pub fn select_mempool_transactions(
     let Some(block_sigops) = remaining_block_sigops.checked_sub(fake_coinbase_tx.sigops) else {
         return Ok(selected_txs);
     };
-    let coinbase: Transaction = fake_coinbase_tx
-        .data
-        .as_ref()
-        .zcash_deserialize_into()
-        .expect("locally constructed coinbase must deserialize");
+    let coinbase: Transaction = fake_coinbase_tx.data.as_ref().zcash_deserialize_into()?;
     if !remaining_shielded.try_add(&coinbase) {
         return Ok(selected_txs);
     }

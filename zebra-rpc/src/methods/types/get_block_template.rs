@@ -42,9 +42,7 @@ use zebra_chain::{
 #[allow(unused_imports)]
 use zebra_chain::serialization::BytesInDisplayOrder;
 
-use zebra_consensus::{
-    error::TransactionError, router::service_trait::BlockVerifierService, MAX_BLOCK_SIGOPS,
-};
+use zebra_consensus::{router::service_trait::BlockVerifierService, BoxError, MAX_BLOCK_SIGOPS};
 use zebra_node_services::mempool::{self, TransactionDependencies};
 use zebra_state::GetBlockTemplateChainInfo;
 
@@ -282,12 +280,13 @@ impl BlockTemplateResponse {
         #[cfg(not(test))] mempool_txs: Vec<VerifiedUnminedTx>,
         #[cfg(test)] mempool_txs: Vec<(InBlockTxDependenciesDepth, VerifiedUnminedTx)>,
         submit_old: Option<bool>,
-    ) -> Result<Self, TransactionError> {
+    ) -> Result<Self, BoxError> {
         // Determine the next block height.
-        let height = chain_info
-            .tip_height
-            .next()
-            .expect("chain tip must be below Height::MAX");
+        let height = chain_info.tip_height.next()?;
+        let target = chain_info
+            .expected_difficulty
+            .to_expanded()
+            .ok_or("invalid difficulty in block template chain info")?;
 
         // Convert transactions into TransactionTemplates.
         #[cfg(not(test))]
@@ -344,11 +343,7 @@ impl BlockTemplateResponse {
                 .collect();
             template.depends.sort_unstable();
             template.depends.dedup();
-            transaction_indices.insert(
-                template.hash.0,
-                u16::try_from(index + 1)
-                    .expect("a 2 MB block has fewer than 65536 valid transactions"),
-            );
+            transaction_indices.insert(template.hash.0, u16::try_from(index + 1)?);
         }
 
         let txs_fee = mempool_txs
@@ -389,12 +384,6 @@ impl BlockTemplateResponse {
             chain_info.chain_history_root,
             &mempool_txs,
         );
-
-        // Convert difficulty
-        let target = chain_info
-            .expected_difficulty
-            .to_expanded()
-            .expect("state always returns a valid difficulty value");
 
         // Convert default values
         let capabilities: Vec<String> = Self::all_capabilities();
