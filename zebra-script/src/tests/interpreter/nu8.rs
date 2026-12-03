@@ -177,3 +177,108 @@ fn checklocktimeverify_is_still_enforced() {
         ))
     ));
 }
+
+#[test]
+fn cached_verifier_validates_sdk_signed_v7_spend() -> zebra_test::prelude::Result<()> {
+    use std::sync::Arc;
+
+    use zcash_primitives::transaction::{
+        sighash::{PrecomputedSighashData, SignableInput},
+        Authorized, TransactionData, Unauthorized,
+    };
+    use zcash_transparent::{
+        address::{Script as SdkScript, TransparentAddress},
+        builder::{TransparentBuilder, TransparentSigningSet},
+        bundle::{OutPoint, TxOut},
+    };
+    use zebra_chain::{
+        block::Height, parameters::NetworkUpgrade, transaction::Transaction, transparent,
+    };
+
+    use crate::{CachedFfiTransaction, Error};
+
+    let mut keys = TransparentSigningSet::new();
+    let public_key = keys.add_key(SecretKey::from_secret_bytes([0x42; 32])?);
+    let address = TransparentAddress::from_pubkey(&public_key);
+    let lock_script = SdkScript::from(address.script());
+    let prevout = transparent::Output::new(40_000u64.try_into()?, lock_script.clone().into());
+
+    let mut builder = TransparentBuilder::empty();
+    builder.add_p2pkh_input(
+        public_key,
+        OutPoint::new([0x53; 32], 0),
+        TxOut::new(40_000u64.try_into()?, lock_script),
+    )?;
+    builder.add_output(&address, 30_000u64.try_into()?)?;
+    let bundle = builder.build().expect("one transparent input and output");
+    let upgrade = NetworkUpgrade::Nu8;
+    let branch = upgrade
+        .branch_id()
+        .expect("NU8 has a branch ID")
+        .try_into()?;
+    let expiry = Height(10).into();
+    let delta = 10_000i64.try_into()?;
+    let unsigned = TransactionData::<Unauthorized>::from_parts_v7_balanced(
+        branch,
+        0,
+        expiry,
+        delta,
+        Some(bundle),
+        None,
+        None,
+        None,
+    )?;
+    let sighash = PrecomputedSighashData::new(unsigned, &())?;
+    let signed_bundle = sighash
+        .tx()
+        .transparent_bundle()
+        .expect("the signed input belongs to this transparent bundle")
+        .clone()
+        .apply_signatures(
+            |input| {
+                *sighash
+                    .signature_hash(&SignableInput::transparent(V7, input))
+                    .as_ref()
+            },
+            &keys,
+        )?;
+    let signed = TransactionData::<Authorized>::from_parts_v7_balanced(
+        branch,
+        0,
+        expiry,
+        delta,
+        Some(signed_bundle),
+        None,
+        None,
+        None,
+    )?
+    .freeze()?;
+    let tx = Transaction::try_from(signed)?;
+    let prevouts = Arc::new(vec![prevout]);
+    let valid = CachedFfiTransaction::new(Arc::new(tx.clone()), prevouts.clone(), upgrade)?;
+    valid.is_valid(0)?;
+
+    let mut inputs = tx.inputs();
+    let [transparent::Input::PrevOut { unlock_script, .. }] = inputs.as_mut_slice() else {
+        panic!("the signed transaction has exactly one P2PKH input");
+    };
+    let mut unlock = unlock_script.as_raw_bytes().to_vec();
+    // The first push contains the DER signature followed by its hash-type byte.
+    let hash_type = usize::from(unlock[0]);
+    assert_eq!(unlock[hash_type], 0x01);
+    unlock[hash_type] = 0x02;
+    *unlock_script = transparent::Script::new(&unlock);
+    let invalid_tx = tx.clone().with_transparent_inputs(inputs);
+    assert_eq!(tx.hash(), invalid_tx.hash());
+    assert_ne!(tx.auth_digest(), invalid_tx.auth_digest());
+    let invalid = CachedFfiTransaction::new(Arc::new(invalid_tx), prevouts, upgrade)?;
+    assert_ne!(valid.context_digest(), invalid.context_digest());
+    assert!(matches!(
+        invalid.is_valid(0),
+        Err(Error::Interpreter {
+            component: ComponentType::PubKey,
+            error: script::Error::Interpreter(_, InterpreterError::SigHashNotAll),
+        })
+    ));
+    Ok(())
+}
