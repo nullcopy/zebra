@@ -116,7 +116,7 @@ impl<R: Read> Read for Envelope<R> {
         if required > self.bytes.capacity() {
             // Grow only after receiving data, and cap geometric growth at the
             // same block-size limit as the reader.
-            let max = usize::try_from(MAX_BLOCK_BYTES).expect("the block size fits in usize");
+            let max = usize::try_from(MAX_BLOCK_BYTES).map_err(io::Error::other)?;
             let capacity = self
                 .bytes
                 .capacity()
