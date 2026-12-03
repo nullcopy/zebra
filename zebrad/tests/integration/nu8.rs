@@ -127,6 +127,40 @@ impl Node {
         Ok(())
     }
 
+    async fn rewind_and_restore(
+        &self,
+        network: &Network,
+        invalidated: block::Hash,
+        restored_height: u32,
+        restored_tip: block::Hash,
+    ) -> Result<()> {
+        let previous = self.block_at(ACTIVATION - 2).await?.hash();
+        let params = serde_json::to_string(&[invalidated.to_string()])?;
+        self.rpc
+            .json_result_from_call::<()>("invalidateblock", &params)
+            .await
+            .map_err(|err| eyre!(err))?;
+        self.wait_for_tip(ACTIVATION - 2, previous).await?;
+
+        // The next-block epoch must also return to NU7, not just the best tip.
+        // A tip immediately before activation would still verify NU8 mempool transactions.
+        let (candidate, height) = self.rpc.block_from_template(network).await?;
+        assert_eq!(height, Height(ACTIVATION - 1));
+        assert!(candidate.transactions[0].version() < 7);
+
+        let reconsidered: Vec<block::Hash> = self
+            .rpc
+            .json_result_from_call("reconsiderblock", &params)
+            .await
+            .map_err(|err| eyre!(err))?;
+        assert!(reconsidered.contains(&invalidated));
+        self.wait_for_tip(restored_height, restored_tip).await?;
+        let (candidate, height) = self.rpc.block_from_template(network).await?;
+        assert_eq!(height, Height(restored_height + 1));
+        assert_eq!(candidate.transactions[0].version(), 7);
+        Ok(())
+    }
+
     async fn propose_and_submit(
         &self,
         network: &Network,
@@ -275,6 +309,8 @@ async fn two_node_activation(config: ZebradConfig, genesis: Option<Block>) -> Re
 
     let final_tip = a.propose_and_submit(network, ACTIVATION + 3).await?;
     b.wait_for_tip(ACTIVATION + 3, final_tip).await?;
+    a.rewind_and_restore(network, shared, ACTIVATION + 3, final_tip)
+        .await?;
 
     // Bring up an empty observer after NU8. It must download the winning branch via P2P.
     b.stop()?;
