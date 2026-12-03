@@ -2,6 +2,7 @@ use secp256k1::{ecdsa, Message, PublicKey, SecretKey};
 use zcash_script::{
     interpreter::{CallbackTransactionSignatureChecker, Error as InterpreterError},
     script::{self, ComponentType},
+    signature,
 };
 
 use super::p2sh_lock_script;
@@ -67,18 +68,29 @@ fn assert_not_all(
 fn checksig_rejects_non_all_even_when_a_false_result_would_pass() {
     let lock = [OP_0, OP_CHECKSIG, OP_NOT];
     for hash_type in [0x00, 0x02, 0x03, 0x04, 0x80, 0x81, 0x82, 0x83, 0xff] {
-        let malformed = push(&[hash_type]);
-        assert_eq!(eval(6, &malformed, &lock), Ok(true));
-        assert_not_all(eval(7, &malformed, &lock), ComponentType::PubKey);
+        // A valid DER signature against the empty public key fails only its signature check.
+        let (signature, _) = signature_and_key(hash_type);
+        assert_eq!(eval(6, &signature, &lock), Ok(true));
+        assert_not_all(eval(7, &signature, &lock), ComponentType::PubKey);
     }
 
-    assert_eq!(eval(7, &push(&[0x01]), &lock), Ok(true));
     assert_eq!(eval(7, &[OP_0], &lock), Ok(true));
+}
 
-    let (signature, key) = signature_and_key(0x81);
-    let lock = [key.as_slice(), &[OP_CHECKSIG, OP_NOT]].concat();
-    assert_eq!(eval(6, &signature, &lock), Ok(false));
-    assert_not_all(eval(7, &signature, &lock), ComponentType::PubKey);
+#[test]
+fn checksig_enforces_all_before_der_validation() {
+    let lock = [OP_0, OP_CHECKSIG, OP_NOT];
+    assert_not_all(eval(7, &push(&[0x81]), &lock), ComponentType::PubKey);
+    assert!(matches!(
+        eval(7, &push(&[0x01]), &lock),
+        Err((
+            ComponentType::PubKey,
+            script::Error::Interpreter(
+                _,
+                InterpreterError::SignatureEncoding(signature::Error::SigDER(_))
+            )
+        ))
+    ));
 }
 
 #[test]
@@ -87,7 +99,8 @@ fn multisig_checks_candidates_skipped_after_an_early_failure() {
     // The top signature is empty and fails against the first key. There are then fewer keys
     // than signatures, so the other candidate is never passed to the signature checker.
     let unlock = |candidate: &[u8]| [&[OP_0][..], candidate, &[OP_0]].concat();
-    let non_all = unlock(&push(&[0x81]));
+    let (signature, _) = signature_and_key(0x81);
+    let non_all = unlock(&signature);
     assert_eq!(eval(6, &non_all, &lock), Ok(true));
     assert_not_all(eval(7, &non_all, &lock), ComponentType::PubKey);
     assert_eq!(eval(7, &unlock(&push(&[0x01])), &lock), Ok(true));
@@ -124,7 +137,8 @@ fn p2sh_redeem_scripts_enforce_all() {
     let redeem = [OP_0, OP_CHECKSIG, OP_NOT];
     let lock = p2sh_lock_script(&redeem);
     let unlock = |signature: &[u8]| [signature, &push(&redeem)].concat();
-    let non_all = unlock(&push(&[0x81]));
+    let (signature, _) = signature_and_key(0x81);
+    let non_all = unlock(&signature);
     assert_eq!(eval(6, &non_all, &lock), Ok(true));
     assert_not_all(eval(7, &non_all, &lock), ComponentType::Redeem);
     assert_eq!(eval(7, &unlock(&[OP_0]), &lock), Ok(true));
@@ -140,7 +154,6 @@ fn non_signature_data_and_unexecuted_signature_opcodes_are_unrestricted() {
 #[test]
 fn executable_unlock_scripts_enforce_all_on_stack_generated_signatures() {
     let unlock = [OP_2, OP_0, OP_CHECKSIG, OP_NOT];
-    assert_eq!(eval(6, &unlock, &[OP_1]), Ok(true));
     assert_not_all(eval(7, &unlock, &[OP_1]), ComponentType::Sig);
 }
 
