@@ -262,7 +262,7 @@ impl PrecomputedTxData {
         // reconstruct a newer format here: v7 includes value-pool deltas and a coinbase bundle,
         // neither of which is represented by the legacy constructor.
         let data = if tx.version() < 5 && data.consensus_branch_id() != branch_id {
-            crate::transaction::compat::transaction_data_from_parts(
+            zp_tx::TransactionData::<zp_tx::Authorized>::from_parts(
                 data.version(),
                 branch_id,
                 data.lock_time(),
@@ -271,7 +271,6 @@ impl PrecomputedTxData {
                 data.sprout_bundle().cloned(),
                 data.sapling_bundle().cloned(),
                 data.orchard_bundle().cloned(),
-                data.ironwood_bundle().cloned(),
             )
         } else {
             data
@@ -547,9 +546,9 @@ fn sighash_inner(
     #[cfg(zcash_unstable = "nu8")]
     if version == TxVersion::V7
         && (sighash_type.encode() != zcash_transparent::sighash::SIGHASH_ALL
-            || !input_index_script_code
+            || input_index_script_code
                 .as_ref()
-                .is_some_and(|(index, _)| u16::try_from(*index).is_ok()))
+                .is_none_or(|(index, _)| u16::try_from(*index).is_err()))
     {
         return Err(SighashError::InvalidV7Context);
     }
