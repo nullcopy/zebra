@@ -262,7 +262,7 @@ impl PrecomputedTxData {
         // reconstruct a newer format here: v7 includes value-pool deltas and a coinbase bundle,
         // neither of which is represented by the legacy constructor.
         let data = if tx.version() < 5 && data.consensus_branch_id() != branch_id {
-            zp_tx::TransactionData::<zp_tx::Authorized>::from_parts(
+            crate::transaction::compat::transaction_data_from_parts(
                 data.version(),
                 branch_id,
                 data.lock_time(),
@@ -271,6 +271,7 @@ impl PrecomputedTxData {
                 data.sprout_bundle().cloned(),
                 data.sapling_bundle().cloned(),
                 data.orchard_bundle().cloned(),
+                data.ironwood_bundle().cloned(),
             )
         } else {
             data
@@ -601,4 +602,43 @@ fn sighash_inner(
             .signature_hash(&signable_input)
             .as_ref(),
     ))
+}
+
+#[cfg(all(test, zcash_unstable = "nu8"))]
+mod tests {
+    use super::*;
+    use crate::transaction::CoinbaseBundle;
+
+    #[test]
+    fn v7_precomputation_preserves_coinbase_effects() {
+        let coinbase = CoinbaseBundle::from_parts(
+            100u32.into(),
+            Zatoshis::const_from_u64(10),
+            Zatoshis::ZERO,
+            vec![0xaa, 0xbb],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let output = transparent::Output::new(Amount::try_from(10).unwrap(), Script::new(&[0x51]));
+        let tx = Transaction::test_v7_coinbase(coinbase, vec![output], Amount::zero());
+        let precomputed =
+            PrecomputedTxData::new(&tx, NetworkUpgrade::Nu8, Arc::new(vec![])).unwrap();
+        let prepared = precomputed.sighash_data.tx();
+
+        assert_eq!(prepared.coinbase_bundle(), tx.coinbase_bundle());
+        assert!(prepared
+            .value_pool_deltas()
+            .iter()
+            .eq(tx.value_pool_deltas().iter()));
+        assert!(prepared.transparent_bundle().unwrap().vin.is_empty());
+    }
+
+    #[test]
+    fn v7_index_count_allows_the_last_representable_index() {
+        let max_count = usize::from(u16::MAX) + 1;
+        assert!(check_v7_index_count(0).is_ok());
+        assert!(check_v7_index_count(max_count).is_ok());
+        assert!(check_v7_index_count(max_count + 1).is_err());
+    }
 }
