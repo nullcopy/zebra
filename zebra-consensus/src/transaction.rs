@@ -1171,6 +1171,12 @@ fn verify_v4_transaction_network_upgrade(
             network_upgrade,
         )),
 
+        #[cfg(zcash_unstable = "nu8")]
+        NetworkUpgrade::Nu8 => Err(TransactionError::UnsupportedByNetworkUpgrade(
+            transaction.version(),
+            network_upgrade,
+        )),
+
         #[cfg(zcash_unstable = "zfuture")]
         NetworkUpgrade::ZFuture => Err(TransactionError::UnsupportedByNetworkUpgrade(
             transaction.version(),
@@ -1247,6 +1253,9 @@ fn verify_v5_transaction_network_upgrade(
         | NetworkUpgrade::Nu6_3
         | NetworkUpgrade::Nu7 => Ok(()),
 
+        #[cfg(zcash_unstable = "nu8")]
+        NetworkUpgrade::Nu8 => Ok(()),
+
         #[cfg(zcash_unstable = "zfuture")]
         NetworkUpgrade::ZFuture => Ok(()),
 
@@ -1306,6 +1315,9 @@ fn verify_v6_transaction_network_upgrade(
 ) -> Result<(), TransactionError> {
     match network_upgrade {
         NetworkUpgrade::Nu6_3 | NetworkUpgrade::Nu7 => Ok(()),
+
+        #[cfg(zcash_unstable = "nu8")]
+        NetworkUpgrade::Nu8 => Ok(()),
 
         #[cfg(zcash_unstable = "zfuture")]
         NetworkUpgrade::ZFuture => Ok(()),

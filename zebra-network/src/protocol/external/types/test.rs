@@ -95,6 +95,26 @@ fn nu7_peer_versions_support_public_and_configured_activation() {
     );
 }
 
+#[cfg(zcash_unstable = "nu8")]
+#[test]
+fn nu8_regtest_requires_the_current_peer_version_at_activation() {
+    use zebra_chain::parameters::testnet::ConfiguredActivationHeights;
+
+    let network = test_networks::with_activations(ConfiguredActivationHeights {
+        nu7: Some(10),
+        nu8: Some(20),
+        ..Default::default()
+    });
+    assert_eq!(
+        Version::min_remote_for_height(&network, block::Height(19)),
+        Version(170_180)
+    );
+    assert_eq!(
+        Version::min_remote_for_height(&network, block::Height(20)),
+        CURRENT_NETWORK_PROTOCOL_VERSION,
+    );
+}
+
 /// Test the min_specified_for_upgrade and min_specified_for_height functions for `network` with
 /// extreme values.
 fn version_extremes(network: &Network) {

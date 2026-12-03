@@ -157,6 +157,10 @@ impl Version {
             (Testnet(params), Nu7) if params.is_default_testnet() || params.is_regtest() => 170_180,
             (Mainnet, Nu7) => 170_190,
 
+            // Experimental NU8 networks use Zebra's current protocol version until one is assigned.
+            #[cfg(zcash_unstable = "nu8")]
+            (_, Nu8) => CURRENT_NETWORK_PROTOCOL_VERSION.0,
+
             // It should be fine to reject peers with earlier network protocol versions on custom testnets for now.
             (Testnet(_), _) => CURRENT_NETWORK_PROTOCOL_VERSION.0,
 

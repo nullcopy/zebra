@@ -863,6 +863,13 @@ impl Arbitrary for Transaction {
             ]
             .boxed(),
 
+            #[cfg(zcash_unstable = "nu8")]
+            NetworkUpgrade::Nu8 => prop_oneof![
+                Self::v5_strategy(ledger_state.clone()),
+                Self::v6_strategy(ledger_state)
+            ]
+            .boxed(),
+
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => prop_oneof![
                 Self::v4_strategy(ledger_state.clone()),

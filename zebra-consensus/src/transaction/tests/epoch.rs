@@ -65,6 +65,39 @@ fn epoch_starts(network: &Network) -> BTreeSet<Height> {
         .collect()
 }
 
+#[cfg(zcash_unstable = "nu8")]
+#[test]
+fn nu8_epoch_prevents_reuse_across_activation_and_rewind() {
+    let network = Network::new_regtest(
+        ConfiguredActivationHeights {
+            nu7: Some(10),
+            nu8: Some(20),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let parent = Height(19);
+    let activation = Height(20);
+    let next = Height(21);
+    let before = VerificationRulesEpoch::containing(&network, parent);
+    let after = VerificationRulesEpoch::containing(&network, activation);
+
+    assert_eq!(before.network_upgrade(), NetworkUpgrade::Nu7);
+    assert_eq!(before.last(), Some(parent));
+    assert!(
+        !before.contains(activation),
+        "pre-NU8 verification cannot be reused"
+    );
+    assert_eq!(after.network_upgrade(), NetworkUpgrade::Nu8);
+    assert_eq!(after.start(), activation);
+    assert_eq!(VerificationRulesEpoch::containing(&network, next), after);
+    assert_eq!(VerificationRulesEpoch::containing(&network, parent), before);
+    assert!(
+        !after.contains(parent),
+        "NU8 verification cannot be reused after rewind"
+    );
+}
+
 /// Each epoch starts at the last network upgrade activation or soft fork activation at or below
 /// its heights, and ends before the next one.
 #[test]

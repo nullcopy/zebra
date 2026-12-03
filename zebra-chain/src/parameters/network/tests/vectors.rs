@@ -107,7 +107,10 @@ fn activates_network_upgrades_correctly() {
         "activation height for all networks after Genesis and BeforeOverwinter should match NU5 activation height"
     );
 
-    for nu in NetworkUpgrade::iter().skip(1) {
+    for nu in NetworkUpgrade::iter()
+        .skip(1)
+        .take_while(|&nu| nu <= NetworkUpgrade::Nu7)
+    {
         let activation_height = nu
             .activation_height(&network)
             .expect("must return an activation height");
@@ -143,6 +146,96 @@ fn activates_network_upgrades_correctly() {
             network.activation_list(),
             expected_activation_heights.iter().cloned().collect(),
             "network activation list should match expected activation heights"
+        );
+    }
+}
+
+#[cfg(zcash_unstable = "nu8")]
+#[test]
+fn nu8_branch_selection_matches_sdk() {
+    use crate::parameters::ConsensusBranchId;
+    use zp_consensus::{BranchId, NetworkUpgrade as SdkUpgrade};
+    use NetworkUpgrade::{Nu7, Nu8};
+
+    let branch_id = Nu8.branch_id().unwrap();
+    assert_eq!(u32::from(branch_id), 0xffff_fffb);
+    assert_eq!(Nu8.to_string(), "NU8");
+    assert_eq!(NetworkUpgrade::try_from(u32::from(branch_id)).unwrap(), Nu8);
+    assert_eq!(BranchId::try_from(branch_id).unwrap(), BranchId::Nu8);
+    assert_eq!(NetworkUpgrade::from(SdkUpgrade::Nu8), Nu8);
+
+    for network in test_networks::all_kinds() {
+        assert_eq!(Nu8.activation_height(&network), None);
+        assert_eq!(network.activation_height(SdkUpgrade::Nu8), None);
+    }
+
+    let network = test_networks::with_activations(ConfiguredActivationHeights {
+        nu7: Some(10),
+        nu8: Some(20),
+        ..Default::default()
+    });
+    assert_eq!(
+        network.activation_height(SdkUpgrade::Nu8),
+        Some(20_u32.into())
+    );
+
+    // Evaluate the activation and return to its parent to simulate a tip rewinding across NU8.
+    for (height, expected_upgrade, expected_branch) in [
+        (19, Nu7, BranchId::Nu7),
+        (20, Nu8, BranchId::Nu8),
+        (21, Nu8, BranchId::Nu8),
+        (19, Nu7, BranchId::Nu7),
+    ] {
+        let height = Height(height);
+        assert_eq!(NetworkUpgrade::current(&network, height), expected_upgrade);
+        assert_eq!(
+            ConsensusBranchId::current(&network, height),
+            expected_upgrade.branch_id()
+        );
+        assert_eq!(
+            BranchId::for_height(&network, height.0.into()),
+            expected_branch
+        );
+    }
+}
+
+#[cfg(zcash_unstable = "nu8")]
+#[test]
+fn nu8_schedule_validates_implicit_nu7_and_upgrade_order() {
+    let nu8 = Some(10);
+    let params =
+        testnet::Parameters::build().with_activation_heights(ConfiguredActivationHeights {
+            nu7: Some(11),
+            nu8,
+            ..Default::default()
+        });
+    assert!(matches!(
+        params,
+        Err(ParametersBuilderError::OutOfOrderUpgrades)
+    ));
+
+    // Omitted and coalesced NU7 activations both count for its subsidy and NSM rules.
+    for nu7 in [None, nu8] {
+        let network = Network::new_regtest(RegtestParameters {
+            activation_heights: ConfiguredActivationHeights {
+                nu7,
+                nu8,
+                ..Default::default()
+            },
+            nsm_reissuance_height: Some(Height(10)),
+            ..Default::default()
+        });
+        assert_eq!(
+            NetworkUpgrade::Nu7.activation_height(&network),
+            Some(Height(10))
+        );
+        assert_eq!(
+            NetworkUpgrade::current(&network, Height(10)),
+            NetworkUpgrade::Nu8
+        );
+        assert_eq!(
+            network.activation_height(zp_consensus::NetworkUpgrade::Nu7),
+            Some(10_u32.into())
         );
     }
 }

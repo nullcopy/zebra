@@ -59,6 +59,14 @@ The legacy `post_nu6_funding_streams` field uses post-NU6 defaults even when
 Regtest skips public DNS seeders before resolving initial peers. Explicitly
 configured local peers remain supported.
 
+An experimental build with `zcash_unstable = "nu8"` accepts a `NU8` height in
+`[network.testnet_parameters.activation_heights]` on configured Testnet and
+Regtest. Omit `NU8` to leave it disabled. Earlier upgrades omitted from the
+schedule follow the usual implicit activation rules: set `NU7` separately to
+run blocks under NU7 before NU8. NU8 is not scheduled on either public network.
+For a configured Testnet, use distinct wire magic, private peers, and checkpoint
+data for that chain.
+
 ## Usage
 
 In order to use a custom Testnet, Zebra must be configured to run on Testnet with non-default Testnet parameters. If the node is meant to mine blocks, it will need a `[mining]` section, and if it's meant to mine blocks with non-coinbase transactions, it will also need the `[rpc]` section so the `send_raw_transaction` RPC method is available.

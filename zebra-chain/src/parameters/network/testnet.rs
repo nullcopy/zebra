@@ -214,6 +214,8 @@ impl From<&BTreeMap<Height, NetworkUpgrade>> for ConfiguredActivationHeights {
                 NetworkUpgrade::Nu6_2 => &mut configured_activation_heights.nu6_2,
                 NetworkUpgrade::Nu6_3 => &mut configured_activation_heights.nu6_3,
                 NetworkUpgrade::Nu7 => &mut configured_activation_heights.nu7,
+                #[cfg(zcash_unstable = "nu8")]
+                NetworkUpgrade::Nu8 => &mut configured_activation_heights.nu8,
                 #[cfg(zcash_unstable = "zfuture")]
                 NetworkUpgrade::ZFuture => &mut configured_activation_heights.zfuture,
                 NetworkUpgrade::Genesis => continue,
@@ -445,6 +447,10 @@ pub struct ConfiguredActivationHeights {
     /// Activation height for `NU7` network upgrade.
     #[serde(rename = "NU7")]
     pub nu7: Option<u32>,
+    /// Activation height for the experimental `NU8` network upgrade.
+    #[cfg(zcash_unstable = "nu8")]
+    #[serde(rename = "NU8")]
+    pub nu8: Option<u32>,
     /// Activation height for `ZFuture` network upgrade.
     #[serde(rename = "ZFuture")]
     #[cfg(zcash_unstable = "zfuture")]
@@ -468,6 +474,8 @@ impl ConfiguredActivationHeights {
             nu6_2,
             nu6_3,
             nu7,
+            #[cfg(zcash_unstable = "nu8")]
+            nu8,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture,
         } = self;
@@ -491,6 +499,8 @@ impl ConfiguredActivationHeights {
             nu6_2,
             nu6_3,
             nu7,
+            #[cfg(zcash_unstable = "nu8")]
+            nu8,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture,
         }
@@ -710,6 +720,8 @@ impl ParametersBuilder {
             nu6_2,
             nu6_3,
             nu7,
+            #[cfg(zcash_unstable = "nu8")]
+            nu8,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture,
         }: ConfiguredActivationHeights,
@@ -736,6 +748,8 @@ impl ParametersBuilder {
                 nu6_2,
                 nu6_3,
                 nu7,
+                #[cfg(zcash_unstable = "nu8")]
+                nu8,
                 #[cfg(zcash_unstable = "zfuture")]
                 zfuture,
             ]
@@ -1045,11 +1059,11 @@ impl ParametersBuilder {
         Ok(())
     }
 
-    /// Returns NU7's configured height without constructing or cloning a network.
+    /// Returns NU7's effective height, including an implicit activation with a later upgrade.
     fn nu7_activation_height(&self) -> Option<Height> {
         self.activation_heights
             .iter()
-            .find_map(|(&height, &upgrade)| (upgrade == NetworkUpgrade::Nu7).then_some(height))
+            .find_map(|(&height, &upgrade)| (upgrade >= NetworkUpgrade::Nu7).then_some(height))
     }
 
     /// Keeps inherited ranges normalized before compatibility checks and serialization.
@@ -1475,7 +1489,7 @@ impl Parameters {
             || !self
                 .activation_heights
                 .values()
-                .any(|upgrade| *upgrade == NetworkUpgrade::Nu7)
+                .any(|upgrade| *upgrade >= NetworkUpgrade::Nu7)
         {
             return Ok(self);
         }

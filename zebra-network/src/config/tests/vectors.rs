@@ -378,6 +378,89 @@ fn public_nsm_seed_survives_config_roundtrip_and_rejects_override() {
 }
 
 #[test]
+#[cfg(not(zcash_unstable = "nu8"))]
+fn nu8_configuration_requires_an_experimental_build() {
+    for network in ["Mainnet", "Testnet", "Regtest"] {
+        let config = format!(
+            "network = '{network}'\n\
+             [testnet_parameters.activation_heights]\n\
+             NU8 = 20\n"
+        );
+        let error = toml::from_str::<Config>(&config).unwrap_err().to_string();
+        assert!(error.contains("unknown field `NU8`"), "{error}");
+    }
+    assert!(NetworkUpgrade::try_from(0xffff_fffb).is_err());
+}
+
+#[test]
+#[cfg(zcash_unstable = "nu8")]
+fn nu8_configuration_roundtrips_and_isolates_custom_testnet() {
+    const ACTIVATIONS: &str = "\
+        [testnet_parameters.activation_heights]\n\
+        Canopy = 1\n\
+        NU7 = 10\n\
+        NU8 = 20\n";
+    assert!(
+        toml::from_str::<Config>(&format!("network = 'Mainnet'\n{ACTIVATIONS}"))
+            .unwrap_err()
+            .to_string()
+            .contains("NU8 activation can only be configured on Testnet or Regtest")
+    );
+
+    let custom_testnet = "\
+        network = 'Testnet'\n\
+        initial_testnet_peers = ['127.0.0.1:18233']\n\
+        [testnet_parameters]\n\
+        network_name = 'PrivateNu8'\n\
+        slow_start_interval = 0\n\
+        funding_streams = []\n\
+        lockbox_disbursements = []\n";
+    let uses_public_magic = format!("{custom_testnet}{ACTIVATIONS}");
+    assert!(toml::from_str::<Config>(&uses_public_magic)
+        .unwrap_err()
+        .to_string()
+        .contains("network_magic distinct from public Testnet"));
+
+    let custom_testnet = format!("{custom_testnet}network_magic = [29, 42, 248, 8]\n{ACTIVATIONS}");
+    let defaults = Config::default();
+    let public_seed = defaults.initial_testnet_peers.first().unwrap();
+    let uses_public_seed = custom_testnet.replace("127.0.0.1:18233", public_seed.as_str());
+    assert!(toml::from_str::<Config>(&uses_public_seed)
+        .unwrap_err()
+        .to_string()
+        .contains("cannot use default initial peers"));
+
+    let regtest = format!("network = 'Regtest'\n{ACTIVATIONS}");
+    for (source, directory) in [
+        (custom_testnet, "privatenu8-1d2af808"),
+        (regtest, "regtest"),
+    ] {
+        let config: Config = toml::from_str(&source).unwrap();
+        let network = &config.network;
+        assert_eq!(network.directory_name(), directory);
+        assert_eq!(network.checkpoint_list().max_height(), Height(0));
+        assert_eq!(
+            network.checkpoint_list().hash(Height(0)),
+            Some(network.genesis_hash())
+        );
+        assert_eq!(
+            NetworkUpgrade::current(network, Height(19)),
+            NetworkUpgrade::Nu7
+        );
+        assert_eq!(
+            NetworkUpgrade::current(network, Height(20)),
+            NetworkUpgrade::Nu8
+        );
+
+        let serialized = toml::to_string(&config).unwrap();
+        assert!(serialized.contains("NU8 = 20"), "{serialized}");
+        let decoded: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(decoded.network, config.network);
+        assert_eq!(decoded.initial_testnet_peers, config.initial_testnet_peers);
+    }
+}
+
+#[test]
 fn incompatible_testnet_requires_isolated_magic() {
     let _init_guard = zebra_test::init();
     let uppercase_seed = Config::default()

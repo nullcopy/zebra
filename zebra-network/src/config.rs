@@ -849,6 +849,16 @@ impl<'de> Deserialize<'de> for Config {
             )
             .map(Network::new_configured_testnet)
             .map_err(de::Error::custom)?,
+            #[cfg(zcash_unstable = "nu8")]
+            (DNetwork::DefaultForKind(NetworkKind::Mainnet), Some(params))
+                if params
+                    .activation_heights
+                    .is_some_and(|heights| heights.nu8.is_some()) =>
+            {
+                return Err(de::Error::custom(
+                    "NU8 activation can only be configured on Testnet or Regtest",
+                ));
+            }
             (DNetwork::DefaultForKind(NetworkKind::Mainnet), _) => Network::Mainnet,
             (DNetwork::DefaultForKind(NetworkKind::Testnet), Some(params)) => {
                 build_configured_testnet::<D>(params, &initial_testnet_peers)?
