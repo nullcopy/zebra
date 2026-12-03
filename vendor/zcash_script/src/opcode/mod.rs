@@ -1,5 +1,7 @@
 //! The individual opcodes that form a script.
 
+// Modified by Zebra: enforces ZIP 248 SIGHASH_ALL-only rules at the signature opcodes.
+
 #![allow(non_camel_case_types)]
 
 use alloc::{borrow::ToOwned, string::String, vec::Vec};

@@ -1,5 +1,7 @@
 //! Execution of opcodes
 
+// Modified by Zebra: adds the ZIP 248 SIGHASH_ALL-only flag and interpreter error.
+
 use alloc::vec::Vec;
 use core::num::TryFromIntError;
 use core::slice::Iter;
