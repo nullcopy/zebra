@@ -43,9 +43,8 @@ async fn regtest_signed_spend() -> Result<()> {
 
 async fn signed_spend() -> Result<()> {
     let mut config = regtest_config(true)?;
-    // This scenario does not test restarts and does not need the backup writes.
-    config.state.ephemeral = true;
-    config.state.debug_skip_non_finalized_state_backup_task = false;
+    config.state.ephemeral = false;
+    config.state.debug_skip_non_finalized_state_backup_task = true;
     // Keep the startup endpoint messages without filling the child log pipe
     // while mining the maturity history over RPC.
     config.tracing.filter =
@@ -70,8 +69,8 @@ async fn signed_spend() -> Result<()> {
     // bounded batches so generating the maturity history does not need a long RPC.
     let spend_height = ACTIVATION + MIN_TRANSPARENT_COINBASE_MATURITY;
     let tip_height = spend_height - 1;
-    let tip_hash = {
-        let mut remaining = tip_height;
+    let early_tip = {
+        let mut remaining = tip_height - 1;
         loop {
             let count = remaining.min(5);
             let hashes = a.rpc.generate(count).await?;
@@ -84,7 +83,7 @@ async fn signed_spend() -> Result<()> {
             }
         }
     };
-    a.wait_for_tip(tip_height, tip_hash).await?;
+    a.wait_for_tip(tip_height - 1, early_tip).await?;
     let funding = a.block_at(ACTIVATION).await?;
     let coinbase = &funding.transactions[0];
     assert!(coinbase.is_coinbase());
@@ -94,6 +93,15 @@ async fn signed_spend() -> Result<()> {
     assert_eq!(tx.version(), 7);
     assert!(!tx.is_coinbase());
     assert_eq!(tx.zcash_serialize_to_vec()?, raw);
+    assert_rejected(
+        &a.rpc,
+        &raw,
+        LegacyCode::Verify,
+        Some("immature transparent coinbase spend"),
+    )
+    .await?;
+    let tip_hash = a.rpc.generate(1).await?[0];
+    a.wait_for_tip(tip_height, tip_hash).await?;
 
     let b = Node::start(&config, b_state.path(), Some(a.p2p)).await?;
     b.wait_for_peer().await?;
@@ -102,9 +110,15 @@ async fn signed_spend() -> Result<()> {
 
     // A malformed header and a well-formed transaction with a disallowed signature hash
     // type must both return node-generated RPC errors, not transport failures.
-    assert_rejected(&a.rpc, &raw[..4], LegacyCode::Deserialization).await?;
+    assert_rejected(&a.rpc, &raw[..4], LegacyCode::Deserialization, None).await?;
     let wrong_signature = wrong_hash_type(&tx, &raw)?;
-    assert_rejected(&a.rpc, &wrong_signature, LegacyCode::Verify).await?;
+    assert_rejected(
+        &a.rpc,
+        &wrong_signature,
+        LegacyCode::Verify,
+        Some("SIGHASH_ALL"),
+    )
+    .await?;
     a.wait_for_tip(tip_height, tip_hash).await?;
     wait_for_mempool(&a.rpc, &[]).await?;
     wait_for_mempool(&b.rpc, &[]).await?;
@@ -132,8 +146,63 @@ async fn signed_spend() -> Result<()> {
         assert_eq!(mined_block.transactions[1].zcash_serialize_to_vec()?, raw);
         wait_for_mempool(&node.rpc, &[]).await?;
     }
+    let spent = tx
+        .spent_outpoints()
+        .next()
+        .expect("the fixture spends one transparent coinbase output");
+    let created = transparent::OutPoint {
+        hash: tx.hash(),
+        index: 0,
+    };
+    assert_utxo(&b.rpc, spent, false).await?;
+    assert_utxo(&b.rpc, created, true).await?;
+
+    // Restore the mined spend from disk, then roll its block out and back in.
+    b.stop()?;
+    let b = Node::start(&config, b_state.path(), None).await?;
+    b.wait_for_tip(spend_height, mined).await?;
+    assert_eq!(
+        b.block_at(spend_height).await?.transactions[1].zcash_serialize_to_vec()?,
+        raw
+    );
+    assert_utxo(&b.rpc, spent, false).await?;
+    assert_utxo(&b.rpc, created, true).await?;
+
+    let params = serde_json::to_string(&[mined.to_string()])?;
+    b.rpc
+        .json_result_from_call::<()>("invalidateblock", &params)
+        .await
+        .map_err(|err| eyre!(err))?;
+    b.wait_for_tip(tip_height, tip_hash).await?;
+    assert_utxo(&b.rpc, spent, true).await?;
+    assert_utxo(&b.rpc, created, false).await?;
+    let reconsidered: Vec<zebra_chain::block::Hash> = b
+        .rpc
+        .json_result_from_call("reconsiderblock", &params)
+        .await
+        .map_err(|err| eyre!(err))?;
+    assert!(reconsidered.contains(&mined));
+    b.wait_for_tip(spend_height, mined).await?;
+    assert_utxo(&b.rpc, spent, false).await?;
+    assert_utxo(&b.rpc, created, true).await?;
     b.stop()?;
     a.stop()
+}
+
+async fn assert_utxo(
+    rpc: &RpcRequestClient,
+    outpoint: transparent::OutPoint,
+    present: bool,
+) -> Result<()> {
+    let output: serde_json::Value = rpc
+        .json_result_from_call(
+            "gettxout",
+            format!(r#"["{}",{},false]"#, outpoint.hash, outpoint.index),
+        )
+        .await
+        .map_err(|err| eyre!(err))?;
+    assert_eq!(!output.is_null(), present, "UTXO {outpoint:?}: {output}");
+    Ok(())
 }
 
 fn build_spend(
@@ -223,7 +292,12 @@ fn wrong_hash_type(tx: &Transaction, raw: &[u8]) -> Result<Vec<u8>> {
     Ok(mutated)
 }
 
-async fn assert_rejected(rpc: &RpcRequestClient, raw: &[u8], expected: LegacyCode) -> Result<()> {
+async fn assert_rejected(
+    rpc: &RpcRequestClient,
+    raw: &[u8],
+    expected: LegacyCode,
+    reason: Option<&str>,
+) -> Result<()> {
     let response: serde_json::Value = serde_json::from_str(
         &rpc.text_from_call("sendrawtransaction", raw_transaction_params(raw))
             .await?,
@@ -233,6 +307,12 @@ async fn assert_rejected(rpc: &RpcRequestClient, raw: &[u8], expected: LegacyCod
         Some(i64::from(i32::from(expected))),
         "expected a JSON-RPC rejection: {response}"
     );
+    if let Some(reason) = reason {
+        assert!(
+            response["error"].to_string().contains(reason),
+            "expected rejection reason {reason}: {response}"
+        );
+    }
     Ok(())
 }
 

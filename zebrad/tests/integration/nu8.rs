@@ -238,7 +238,7 @@ fn regtest_config(allow_unshielded_coinbase_spends: bool) -> Result<ZebradConfig
             nu8: Some(ACTIVATION),
             ..Default::default()
         },
-        should_allow_unshielded_coinbase_spends: allow_unshielded_coinbase_spends.then_some(true),
+        should_allow_unshielded_coinbase_spends: Some(allow_unshielded_coinbase_spends),
         ..Default::default()
     });
     let mut config = os_assigned_rpc_port_config(false, &network)?;
@@ -272,6 +272,7 @@ async fn two_node_activation(config: ZebradConfig, genesis: Option<Block>) -> Re
         a.rpc.submit_block(genesis).await?;
     }
     wait_for_mempool_activation(&a.rpc).await?;
+    b.wait_for_tip(0, network.genesis_hash()).await?;
     wait_for_mempool_activation(&b.rpc).await?;
     b.assert_block(0, network.genesis_hash()).await?;
 
