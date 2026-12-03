@@ -54,6 +54,8 @@ mod sigops;
 mod state_before_crypto;
 #[cfg(test)]
 mod transparent_scripts;
+#[cfg(zcash_unstable = "nu8")]
+mod v7_crypto;
 
 /// Returns the timeout duration for tests, extended when running under coverage
 /// instrumentation to account for the performance overhead.

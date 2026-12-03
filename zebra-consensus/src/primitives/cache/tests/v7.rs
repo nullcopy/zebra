@@ -38,7 +38,7 @@ use super::super::CachedItem;
 
 /// Builds a signed transaction spending two transparent UTXOs, two Sapling notes and one
 /// Orchard note, and paying Sapling, Ironwood and transparent outputs.
-fn mixed_transaction() -> (Transaction, Vec<transparent::Output>) {
+pub(crate) fn mixed_transaction() -> (Transaction, Vec<transparent::Output>) {
     let network = Network::new_regtest(
         ConfiguredActivationHeights {
             nu5: Some(1),
@@ -205,6 +205,13 @@ fn replace_wire_field<const N: usize>(
     Transaction::zcash_deserialize(bytes.as_slice()).expect("the replacement has a valid encoding")
 }
 
+/// Changes one bundle's binding signature in the wire authorization data.
+pub(crate) fn mutate_binding_signature(tx: &Transaction, signature: [u8; 64]) -> Transaction {
+    let mut mutated = signature;
+    mutated[32] ^= 1;
+    replace_wire_field(tx, signature, mutated)
+}
+
 async fn verify_halo2_single(item: halo2::Item) -> Result<(), BoxError> {
     tokio::task::spawn_blocking(move || item.verify_single(&halo2::VERIFYING_KEY_NU6_3_ONWARD))
         .await?
@@ -332,10 +339,10 @@ async fn v7_mixed_bundles_use_complete_signature_and_cache_contexts() {
         let (wrong_actions, wrong_orchard_binding) =
             wrong_script_hasher.v7_orchard_sighashes().unwrap();
 
-        let sig = <[u8; 64]>::from(orchard_bundle.authorization().binding_signature());
-        let mut bad_sig = sig;
-        bad_sig[32] ^= 1;
-        let bad_auth = replace_wire_field(&tx, sig, bad_sig);
+        let bad_auth = mutate_binding_signature(
+            &tx,
+            orchard_bundle.authorization().binding_signature().into(),
+        );
         assert_eq!(
             tx.hash(),
             bad_auth.hash(),

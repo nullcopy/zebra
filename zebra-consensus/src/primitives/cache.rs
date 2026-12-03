@@ -55,6 +55,9 @@ use crate::BoxError;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(test, zcash_unstable = "nu8"))]
+pub(crate) use tests::{mixed_transaction, mutate_binding_signature};
+
 /// The number of verified keys retained per cache: one per bundle, or one per transparent input.
 ///
 /// Sized to hold several blocks of history plus a full mempool, so that a transaction gossiped
