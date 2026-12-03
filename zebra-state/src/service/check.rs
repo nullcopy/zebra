@@ -428,6 +428,9 @@ pub(crate) fn initial_contextual_validity(
 /// height. From then on the block subsidy depends on the NSM value balance after the parent block,
 /// which is only known during contextual validation, so the checks run here instead.
 ///
+/// At NU8 this includes any v7 coinbase's encoded subsidy, lockbox deposit, and fee delta.
+/// The gross fees are calculated from the spent UTXOs on the same parent chain.
+///
 /// [zip]: https://zips.z.cash/zip-0237
 pub(crate) fn nsm_subsidy_is_valid(
     contextual: &ContextuallyVerifiedBlock,

@@ -42,6 +42,36 @@ pub fn transaction() -> (Transaction, Vec<u8>) {
     (transaction, transaction_bytes)
 }
 
+/// Builds a v7 coinbase with the given encoded amounts and a matching transparent payout.
+#[cfg(all(zcash_unstable = "nu8", any(test, feature = "proptest-impl")))]
+pub fn transparent_v7_coinbase(
+    height: crate::block::Height,
+    subsidy: u64,
+    lockbox: u64,
+    gross_fees: u64,
+) -> Transaction {
+    use zcash_primitives::transaction::zip248::CoinbaseBundle;
+    use zcash_protocol::value::Zatoshis;
+
+    let subsidy = Zatoshis::from_u64(subsidy).unwrap();
+    let lockbox = Zatoshis::from_u64(lockbox).unwrap();
+    let fees = Zatoshis::from_u64(gross_fees).unwrap();
+    let bundle =
+        CoinbaseBundle::from_parts(height.0.into(), subsidy, lockbox, vec![], vec![], None)
+            .unwrap();
+    let coinbase_delta = bundle.value_pool_delta(fees);
+    let payout = i64::from(coinbase_delta) + i64::try_from(gross_fees).unwrap();
+    let output = transparent::Output::new(
+        crate::amount::Amount::try_from(payout).unwrap(),
+        transparent::Script::new(&[0x51]), // OP_TRUE
+    );
+    Transaction::test_v7_coinbase(
+        bundle,
+        vec![output],
+        crate::amount::Amount::try_from(gross_fees).unwrap(),
+    )
+}
+
 /// Serialized synthetic V4 block with unique one-input/one-output transactions.
 ///
 /// Each transaction has a 107-byte scriptSig and 25-byte scriptPubKey, matching the

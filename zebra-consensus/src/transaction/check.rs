@@ -27,6 +27,36 @@ use zebra_chain::{
 
 use crate::error::TransactionError;
 
+/// Checks ZIP 248 rules for decoded and locally constructed v7 transactions.
+#[cfg(zcash_unstable = "nu8")]
+pub(super) fn v7_consensus_rules(
+    tx: &Transaction,
+    height: Height,
+    network_upgrade: NetworkUpgrade,
+) -> Result<(), TransactionError> {
+    if network_upgrade != NetworkUpgrade::Nu8 {
+        return Err(TransactionError::UnsupportedByNetworkUpgrade(
+            tx.version(),
+            network_upgrade,
+        ));
+    }
+
+    if let Some(coinbase) = tx.coinbase_bundle() {
+        let encoded = u32::from(coinbase.block_height());
+        if encoded != height.0 {
+            return Err(TransactionError::CoinbaseBlockHeight {
+                encoded,
+                block_height: height,
+            });
+        }
+    }
+
+    // The SDK checks expiry against the encoded height; the common branch-ID and
+    // expiry checks also bind the transaction to the current verification context.
+    tx.check_v7_consensus_rules()
+        .map_err(TransactionError::InvalidV7Transaction)
+}
+
 /// Checks if the transaction's lock time allows this transaction to be included in a block.
 ///
 /// Arguments:
@@ -128,7 +158,7 @@ pub fn lock_time_has_passed(
 ///
 /// This check counts both `Coinbase` and `PrevOut` transparent inputs.
 pub fn has_inputs_and_outputs(tx: &Transaction) -> Result<(), TransactionError> {
-    if !tx.has_transparent_or_shielded_inputs() {
+    if !tx.is_coinbase() && !tx.has_transparent_or_shielded_inputs() {
         Err(TransactionError::NoInputs)
     } else if !tx.has_transparent_or_shielded_outputs() {
         Err(TransactionError::NoOutputs)

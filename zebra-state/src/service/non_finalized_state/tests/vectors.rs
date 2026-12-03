@@ -1738,6 +1738,166 @@ fn nsm_subsidy_tracks_the_nsm_value_balance() -> Result<()> {
     Ok(())
 }
 
+/// The encoded v7 subsidy and lockbox deposit follow actual parent state,
+/// and rewinding the first NU8 block restores the pre-NU8 pools.
+#[cfg(zcash_unstable = "nu8")]
+#[test]
+fn v7_coinbase_uses_parent_subsidy_and_rewinds_pools() -> Result<()> {
+    use crate::ValidateContextError;
+    use zebra_chain::{
+        block::{
+            tests::generate::transparent_v7_coinbase, ChainHistoryBlockTxAuthCommitmentHash,
+            CHAIN_HISTORY_ACTIVATION_RESERVED,
+        },
+        parameters::{
+            subsidy::{
+                block_subsidy_with_parent_pools, funding_stream_values, scheduled_block_subsidy,
+                CoinbaseTransactionError, FundingStreamReceiver,
+            },
+            testnet::{
+                ConfiguredActivationHeights, ConfiguredFundingStreamRecipient,
+                ConfiguredFundingStreams, RegtestParameters,
+            },
+        },
+        transaction::{LockTime, Transaction},
+    };
+
+    let height = Height(2);
+    let activation = Height(1);
+    let initial_reserve = Amount::try_from(1_000_000_000_u64)?;
+    let network = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu7: Some(activation.0),
+            nu8: Some(height.0),
+            ..Default::default()
+        },
+        funding_streams: Some(vec![ConfiguredFundingStreams {
+            height_range: Some(height..Height(100)),
+            recipients: Some(vec![ConfiguredFundingStreamRecipient {
+                receiver: FundingStreamReceiver::Deferred,
+                numerator: 12,
+                addresses: None,
+            }]),
+        }]),
+        nsm_reissuance_height: Some(height),
+        initial_nsm_value_balance: Some(initial_reserve),
+        ..Default::default()
+    });
+    let block = |height: Height, parent, coinbase, history_root| {
+        let mut block = zebra_test::vectors::BLOCK_MAINNET_347499_BYTES
+            .zcash_deserialize_into::<Block>()
+            .unwrap();
+        let header = Arc::make_mut(&mut block.header);
+        header.time += chrono::Duration::minutes(height.0.into());
+        header.previous_block_hash = parent;
+        block.transactions = vec![Arc::new(coinbase)];
+        let commitment = ChainHistoryBlockTxAuthCommitmentHash::from_commitments(
+            &history_root,
+            &block.auth_data_root(),
+        )
+        .into();
+        Arc::new(block).set_block_commitment(commitment)
+    };
+
+    let parent_coinbase = Transaction::test_v5(
+        NetworkUpgrade::Nu7,
+        vec![transparent::Input::Coinbase {
+            height: activation,
+            data: vec![1],
+            sequence: u32::MAX,
+        }],
+        vec![transparent::Output::new(
+            scheduled_block_subsidy(activation, &network)?,
+            transparent::Script::new(&[0x51]),
+        )],
+        LockTime::unlocked(),
+        activation,
+    );
+    let parent = block(
+        activation,
+        network.genesis_hash(),
+        parent_coinbase,
+        CHAIN_HISTORY_ACTIVATION_RESERVED.into(),
+    );
+
+    let finalized_state = FinalizedState::new(&Config::ephemeral(), &network)?;
+    let mut state = NonFinalizedState::new(&network);
+    state.commit_new_chain(parent.clone().prepare(), &finalized_state)?;
+    let chain = state.best_chain().expect("the parent was committed");
+    let history = chain.history_block_commitment_tree();
+    let history_root = history.hash().expect("history is active on the parent");
+    let parent_pools = chain.chain_value_pools;
+    assert_eq!(parent_pools.nsm_amount(), initial_reserve);
+
+    let scheduled = scheduled_block_subsidy(height, &network)?;
+    let subsidy = block_subsidy_with_parent_pools(height, &network, parent_pools)?;
+    let reissued = (subsidy - scheduled)?;
+    assert!(!reissued.is_zero());
+    let deposit = funding_stream_values(height, &network, subsidy)?
+        .remove(&FundingStreamReceiver::Deferred)
+        .expect("the deferred stream is active");
+    assert!(!deposit.is_zero());
+
+    let child = |subsidy, deposit, fees| {
+        block(
+            height,
+            parent.hash(),
+            transparent_v7_coinbase(height, subsidy, deposit, fees),
+            history_root,
+        )
+    };
+    let wrong_subsidy = child(scheduled.into(), deposit.into(), 0);
+    assert!(matches!(
+        state.commit_block(wrong_subsidy.prepare(), &finalized_state),
+        Err(ValidateContextError::InvalidSubsidy {
+            subsidy_error: CoinbaseTransactionError::CoinbaseSubsidyMismatch { .. },
+            ..
+        })
+    ));
+    let wrong_deposit = child(subsidy.into(), 0, 0);
+    assert!(matches!(
+        state.commit_block(wrong_deposit.prepare(), &finalized_state),
+        Err(ValidateContextError::InvalidSubsidy {
+            subsidy_error: CoinbaseTransactionError::CoinbaseLockboxMismatch { .. },
+            ..
+        })
+    ));
+    let wrong_fees = child(subsidy.into(), deposit.into(), 1);
+    assert!(matches!(
+        state.commit_block(wrong_fees.prepare(), &finalized_state),
+        Err(ValidateContextError::InvalidSubsidy {
+            subsidy_error: CoinbaseTransactionError::CoinbaseFeeMismatch { .. },
+            ..
+        })
+    ));
+
+    let valid = child(subsidy.into(), deposit.into(), 0);
+    state.commit_block(valid.clone().prepare(), &finalized_state)?;
+    let new_pools = state.best_chain().unwrap().chain_value_pools;
+    assert_eq!(new_pools.nsm_amount(), (initial_reserve - reissued)?);
+    assert_eq!(new_pools.deferred_amount(), deposit);
+    assert_eq!(
+        new_pools.total()?,
+        (parent_pools.total()? + subsidy)?,
+        "transparent payouts plus the deferred deposit equal the subsidy"
+    );
+
+    state.invalidate_block(valid.hash())?;
+    let chain = state.best_chain().expect("the parent is still in state");
+    assert_eq!(chain.chain_value_pools, parent_pools);
+    assert_eq!(
+        chain.history_block_commitment_tree().hash(),
+        Some(history_root)
+    );
+    let outpoint = transparent::OutPoint {
+        hash: valid.transactions[0].hash(),
+        index: 0,
+    };
+    assert!(chain.created_utxo(&outpoint).is_none());
+
+    Ok(())
+}
+
 /// Regression test for the equal-work tie-break in `Chain::cmp`.
 ///
 /// Sibling blocks always have equal work on Zcash (`nBits` is fully determined by their

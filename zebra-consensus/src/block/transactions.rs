@@ -47,7 +47,8 @@ where
     V::Future: Send + 'static,
 {
     /// Verifies the block's transactions, apart from the ones that it takes from the mempool,
-    /// and returns the block's signature operation count and miner fees.
+    /// and returns the block's signature operation count and gross fees across all transaction
+    /// formats, before the ZIP 235 contribution.
     pub(super) async fn verify(
         self,
     ) -> Result<(u32, Result<Amount<NonNegative>, amount::Error>), VerifyBlockError> {

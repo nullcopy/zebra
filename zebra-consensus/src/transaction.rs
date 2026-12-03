@@ -211,16 +211,9 @@ pub struct BlockResponse {
     /// will be checked during contextual validation.
     pub tx_id: UnminedTxId,
 
-    /// The miner fee for this transaction.
+    /// The gross fee paid by this transaction, before the block's ZIP 235 contribution.
     ///
-    /// `None` for coinbase transactions.
-    ///
-    /// # Consensus
-    ///
-    /// > The remaining value in the transparent transaction value pool
-    /// > of a coinbase transaction is destroyed.
-    ///
-    /// <https://zips.z.cash/protocol/protocol.pdf#transactions>
+    /// `None` for coinbase transactions, which collect fees rather than pay them.
     pub miner_fee: Option<Amount<NonNegative>>,
 
     /// The total number of transparent signature operations counted for block
@@ -325,6 +318,13 @@ where
             // The UTXOs are required for almost all the async checks.
             let (spent_utxos, spent_outputs) =
                 Self::block_spent_utxos(tx.clone(), known_utxos, state.clone()).await?;
+
+            #[cfg(zcash_unstable = "nu8")]
+            if tx.coinbase_bundle().is_some() {
+                tx.value_balance(&spent_utxos)
+                    .and_then(|balance| balance.check_v7_transparent_delta(&tx))
+                    .map_err(TransactionError::InvalidV7ValueBalance)?;
+            }
 
             let cached_ffi_transaction =
                 Arc::new(CachedFfiTransaction::new(tx.clone(), Arc::new(spent_outputs), nu).map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?);
@@ -837,6 +837,8 @@ pub(crate) fn check_block_context_rules(
         TxVersion::V4 => verify_v4_transaction_network_upgrade(tx, block.network_upgrade),
         TxVersion::V5 => verify_v5_transaction_network_upgrade(tx, block.network_upgrade),
         TxVersion::V6 => verify_v6_transaction_network_upgrade(tx, block.network_upgrade),
+        #[cfg(zcash_unstable = "nu8")]
+        TxVersion::V7 => Ok(()), // Checked in the common v7 rules above.
         _ => Err(TransactionError::WrongVersion),
     }
 }
@@ -868,6 +870,11 @@ fn check_common_consensus_rules(
     network_upgrade: NetworkUpgrade,
     network: &Network,
 ) -> Result<(), TransactionError> {
+    #[cfg(zcash_unstable = "nu8")]
+    if tx.tx_version() == TxVersion::V7 {
+        check::v7_consensus_rules(tx, height, network_upgrade)?;
+    }
+
     check_structure_and_network_rules(tx, height, network_upgrade, network)?;
 
     if tx.is_coinbase() {
@@ -1676,17 +1683,21 @@ fn queue_orchard_item(
     checks.push(verifier.oneshot(item));
 }
 
-/// Calculates the miner fee from the transaction's value balance.
+/// Validates the transaction's gross fee using the outputs it actually spends.
 fn miner_fee(
     tx: &Transaction,
     spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
 ) -> Result<Amount<NonNegative>, TransactionError> {
-    match tx.value_balance(spent_utxos) {
-        Ok(value_balance) => value_balance
-            .remaining_transaction_value()
-            .map_err(|_| TransactionError::IncorrectFee),
-        Err(_) => Err(TransactionError::IncorrectFee),
-    }
+    tx.value_balance(spent_utxos)
+        .and_then(|balance| balance.transaction_fee(tx))
+        .map_err(|_error| {
+            #[cfg(zcash_unstable = "nu8")]
+            if tx.version() == 7 {
+                return TransactionError::InvalidV7ValueBalance(_error);
+            }
+
+            TransactionError::IncorrectFee
+        })
 }
 
 /// A set of unordered asynchronous checks that should succeed.

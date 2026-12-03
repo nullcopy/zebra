@@ -55,7 +55,7 @@ pub fn coinbase_is_first(block: &Block) -> Result<Arc<transaction::Transaction>,
     // > A transparent input in a non-coinbase transaction MUST NOT have a null prevout
     //
     // <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
-    if !rest.all(|tx| tx.is_valid_non_coinbase()) {
+    if !rest.all(|tx| !tx.is_coinbase() && tx.is_valid_non_coinbase()) {
         Err(TransactionError::CoinbaseAfterFirst)?;
     }
 
@@ -282,9 +282,9 @@ pub fn merkle_root_validity(
 /// The block hash commits to the header, and the header commits to the transaction IDs through
 /// its Merkle root, so callers must also check [`merkle_root_validity()`] before trusting `height`.
 ///
-/// Before V5, the coinbase input script that holds the height is part of the transaction ID. From
-/// V5 onward it is authorizing data, which the transaction ID doesn't commit to ([ZIP 244]), so a
-/// peer can rewrite the height without changing the block hash. But a V5 or later transaction ID
+/// Before V5, the coinbase input script that holds the height is part of the transaction ID. In
+/// V5 and V6 it is authorizing data, which the transaction ID doesn't commit to ([ZIP 244]), so a
+/// peer can rewrite the height without changing the block hash. But a V5 or V6 transaction ID
 /// commits to the expiry height, which must equal the block height in every valid coinbase that
 /// can have that version:
 ///
@@ -292,6 +292,8 @@ pub fn merkle_root_validity(
 /// > height.
 ///
 /// <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
+///
+/// V7 commits to the height in its coinbase bundle as well as the expiry height.
 ///
 /// # Security
 ///
