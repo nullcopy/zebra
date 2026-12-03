@@ -1,0 +1,4 @@
+project: zebra-state
+kind: Added
+body: Added contextual ZIP 248 v7 fee and issuance validation on experimental NU8 networks behind `zcash_unstable="nu8"`.
+time: 2026-12-03T04:17:23Z

@@ -1,0 +1,4 @@
+project: zebra-script
+kind: Added
+body: Added ZIP 248 v7 signature verification and mandatory SIGHASH_ALL enforcement behind `zcash_unstable="nu8"`.
+time: 2026-12-03T04:17:23Z

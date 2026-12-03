@@ -1,0 +1,4 @@
+project: zebra-network
+kind: Added
+body: Added configurable NU8 activation on isolated test networks behind `zcash_unstable="nu8"`.
+time: 2026-12-03T04:17:23Z

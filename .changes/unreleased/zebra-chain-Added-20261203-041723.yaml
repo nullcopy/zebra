@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Added
+body: Added experimental ZIP 248 v7 transaction parsing, coinbase metadata, commitments, and signature contexts behind `zcash_unstable="nu8"`.
+time: 2026-12-03T04:17:23Z
