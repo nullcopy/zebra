@@ -351,10 +351,15 @@ async fn v7_mixed_bundles_use_complete_signature_and_cache_contexts() {
 
         let anchor = orchard_bundle.anchor().to_bytes();
         let bad_anchor = replace_wire_field(&tx, anchor, [0; 32]);
-        assert_ne!(tx.hash(), bad_anchor.hash());
+        // The anchor is authorizing data too. Its signatures still verify, so the
+        // changed witnessed ID must prevent the cached proof from being reused.
+        assert_eq!(tx.hash(), bad_anchor.hash());
+        assert_ne!(wtx_id, witnessed_id(&bad_anchor));
         let bad_anchor_hasher = SigHasher::new(&bad_anchor, NetworkUpgrade::Nu8, prevouts).unwrap();
         let (bad_anchor_actions, bad_anchor_binding) =
             bad_anchor_hasher.v7_orchard_sighashes().unwrap();
+        assert_eq!(bad_anchor_actions, orchard_actions);
+        assert_eq!(bad_anchor_binding, orchard_binding);
 
         let invalid_sapling = [
             sapling::Item::new_v7(
