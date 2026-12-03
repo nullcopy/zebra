@@ -461,6 +461,76 @@ fn nu8_configuration_roundtrips_and_isolates_custom_testnet() {
 
 #[cfg(zcash_unstable = "nu8")]
 #[test]
+fn nu8_configuration_rejects_nonzero_lockbox_disbursement_at_activation() {
+    const PAYOUT: &str = "t26ovBdKAJLtrvBsE2QGF4nqBkEuptuPFZz";
+    let disbursement = |amount: u32| {
+        format!("lockbox_disbursements = [{{ address = '{PAYOUT}', amount = {amount} }}]\n")
+    };
+    let positive = disbursement(1);
+    let zero = disbursement(0);
+
+    for (kind, nonzero) in [("Testnet", ""), ("Regtest", positive.as_str())] {
+        let config_with = |earlier_activations, disbursements| {
+            toml::from_str::<Config>(&format!(
+                "network = '{kind}'\n\
+                 initial_testnet_peers = []\n\
+                 [testnet_parameters]\n\
+                 network_magic = [29, 42, 248, 8]\n\
+                 slow_start_interval = 0\n\
+                 funding_streams = []\n\
+                 {disbursements}\
+                 [testnet_parameters.activation_heights]\n\
+                 Canopy = 1\n\
+                 {earlier_activations}\
+                 NU8 = 20\n",
+            ))
+        };
+        for nu6_1 in ["", "'NU6.1' = 20\n"] {
+            let error = config_with(nu6_1, nonzero).unwrap_err().to_string();
+            assert!(
+                error.contains("activate NU6.1 before NU8, clear lockbox_disbursements"),
+                "{kind}: {error}",
+            );
+            for compatible in ["lockbox_disbursements = []\n", zero.as_str()] {
+                let config = config_with(nu6_1, compatible).unwrap();
+                assert_eq!(
+                    NetworkUpgrade::Nu6_1.activation_height(&config.network),
+                    Some(Height(20)),
+                );
+                assert!(config
+                    .network
+                    .lockbox_disbursement_total_amount(Height(20))
+                    .is_zero());
+            }
+        }
+        for before_nu8 in ["'NU6.1' = 10\n", "NU7 = 10\n"] {
+            let config = config_with(before_nu8, nonzero).unwrap();
+            assert!(!config
+                .network
+                .lockbox_disbursement_total_amount(Height(10))
+                .is_zero());
+            assert!(config
+                .network
+                .lockbox_disbursement_total_amount(Height(20))
+                .is_zero());
+        }
+    }
+
+    for kind in ["Mainnet", "Testnet"] {
+        let config: Config = toml::from_str(&format!("network = '{kind}'")).unwrap();
+        let height = NetworkUpgrade::Nu6_1
+            .activation_height(&config.network)
+            .unwrap();
+        assert!(!config
+            .network
+            .lockbox_disbursement_total_amount(height)
+            .is_zero());
+        assert_eq!(NetworkUpgrade::Nu8.activation_height(&config.network), None);
+    }
+}
+
+#[cfg(zcash_unstable = "nu8")]
+#[test]
 fn nu8_rejects_public_checkpoints_from_all_config_sources() {
     use zebra_chain::block::Hash;
 

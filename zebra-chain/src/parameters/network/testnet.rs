@@ -799,7 +799,7 @@ impl ParametersBuilder {
     /// If `funding_streams` is longer than `testnet::FUNDING_STREAMS`, and one
     /// of the extra streams requires a default value.
     pub fn with_funding_streams(mut self, funding_streams: Vec<ConfiguredFundingStreams>) -> Self {
-        let nu7 = self.nu7_activation_height();
+        let nu7 = self.effective_activation_height(NetworkUpgrade::Nu7);
         self.funding_streams = funding_streams
             .into_iter()
             .enumerate()
@@ -911,7 +911,7 @@ impl ParametersBuilder {
             return Err(ParametersBuilderError::InvalidActivationHeight);
         }
 
-        let nu7_activation_height = self.nu7_activation_height();
+        let nu7_activation_height = self.effective_activation_height(NetworkUpgrade::Nu7);
 
         if nu7_activation_height.is_none_or(|nu7_height| deployment_height < nu7_height) {
             return Err(ParametersBuilderError::NsmReissuanceHeightBeforeNu7);
@@ -954,6 +954,25 @@ impl ParametersBuilder {
             .map(|ConfiguredLockboxDisbursement { address, amount }| (address, amount))
             .collect();
         self
+    }
+
+    /// ZIP 248 coinbases cannot pay the one-time NU6.1 lockbox disbursement.
+    #[cfg(zcash_unstable = "nu8")]
+    fn check_nu8_lockbox_disbursements(&self) -> Result<(), ParametersBuilderError> {
+        let Some(nu8) = self.effective_activation_height(NetworkUpgrade::Nu8) else {
+            return Ok(());
+        };
+        if self
+            .effective_activation_height(NetworkUpgrade::Nu6_1)
+            .is_some_and(|nu6_1| nu6_1 >= nu8)
+            && self
+                .lockbox_disbursements
+                .iter()
+                .any(|(_, amount)| !amount.is_zero())
+        {
+            return Err(ParametersBuilderError::LockboxDisbursementAtNu8);
+        }
+        Ok(())
     }
 
     /// Sets the checkpoints for the network as the provided [`ConfiguredCheckpoints`].
@@ -1055,7 +1074,9 @@ impl ParametersBuilder {
         if height_for_halving(1, network).is_none()
             || (!self.funding_streams.is_empty()
                 && network.funding_stream_address_change_interval() == 0)
-            || (self.nu7_activation_height().is_some()
+            || (self
+                .effective_activation_height(NetworkUpgrade::Nu7)
+                .is_some()
                 && u64::try_from(network.post_nu7_halving_interval())
                     .map_or(true, |interval| interval == 0 || interval > LN2_SCALED))
         {
@@ -1100,17 +1121,17 @@ impl ParametersBuilder {
         Ok(())
     }
 
-    /// Returns NU7's effective height, including an implicit activation with a later upgrade.
-    fn nu7_activation_height(&self) -> Option<Height> {
+    /// Returns an upgrade's activation height, including implicit activations.
+    fn effective_activation_height(&self, upgrade: NetworkUpgrade) -> Option<Height> {
         self.activation_heights
             .iter()
-            .find_map(|(&height, &upgrade)| (upgrade >= NetworkUpgrade::Nu7).then_some(height))
+            .find_map(|(&height, &active)| (active >= upgrade).then_some(height))
     }
 
     /// Keeps inherited ranges normalized before compatibility checks and serialization.
     /// Called only before explicit funding streams lock the activation schedule.
     fn update_funding_stream_end_height(&mut self) {
-        let nu7 = self.nu7_activation_height();
+        let nu7 = self.effective_activation_height(NetworkUpgrade::Nu7);
         if let Some(streams) = self.funding_streams.last_mut() {
             streams.set_end_height(nu7_funding_stream_end_height(
                 testnet::POST_NU6_1_FUNDING_STREAM_END_HEIGHT,
@@ -1179,7 +1200,10 @@ impl ParametersBuilder {
     pub fn to_network(self) -> Result<Network, ParametersBuilderError> {
         self.check_nsm_reissuance_height()?;
         #[cfg(zcash_unstable = "nu8")]
-        self.check_nu8_checkpoints()?;
+        {
+            self.check_nu8_lockbox_disbursements()?;
+            self.check_nu8_checkpoints()?;
+        }
 
         let mut network = self.to_network_unchecked();
         self.validate_halving_interval(&network)?;
@@ -1398,7 +1422,10 @@ impl Parameters {
 
         parameters.check_nsm_reissuance_height()?;
         #[cfg(zcash_unstable = "nu8")]
-        parameters.check_nu8_checkpoints()?;
+        {
+            parameters.check_nu8_lockbox_disbursements()?;
+            parameters.check_nu8_checkpoints()?;
+        }
         check_funding_streams(&parameters.funding_streams)?;
 
         Self {

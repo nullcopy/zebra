@@ -150,6 +150,12 @@ pub enum ParametersBuilderError {
     #[non_exhaustive]
     PublicTestnetCheckpointsAtNu8,
 
+    /// The v7 coinbase format cannot represent a nonzero one-time lockbox disbursement.
+    #[cfg(zcash_unstable = "nu8")]
+    #[error("v7 mining cannot encode a nonzero one-time lockbox disbursement at or after NU8; activate NU6.1 before NU8, clear lockbox_disbursements, or configure only zero amounts")]
+    #[non_exhaustive]
+    LockboxDisbursementAtNu8,
+
     #[error("the NSM reissuance height must be at or after the NU7 activation height")]
     #[non_exhaustive]
     NsmReissuanceHeightBeforeNu7,

@@ -72,6 +72,13 @@ At least one checkpoint must cover the mandatory historical checkpoint height
 before NU8. NU8 and later blocks receive full verification even if the custom
 list contains later checkpoints.
 
+V7 mining cannot encode nonzero one-time NU6.1 lockbox disbursements. If NU6.1
+activates at NU8, explicitly or because NU6.1 and intervening upgrades are
+omitted, the node rejects a nonzero disbursement at startup. Set NU6.1 to an
+earlier height, clear `lockbox_disbursements` with `[]`, or configure only zero
+amounts. Configured Testnets inherit the public Testnet disbursements unless
+overridden.
+
 ## Usage
 
 In order to use a custom Testnet, Zebra must be configured to run on Testnet with non-default Testnet parameters. If the node is meant to mine blocks, it will need a `[mining]` section, and if it's meant to mine blocks with non-coinbase transactions, it will also need the `[rpc]` section so the `send_raw_transaction` RPC method is available.
