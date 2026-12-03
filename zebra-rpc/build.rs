@@ -167,7 +167,12 @@ fn build_rpc_schema() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = env::var("OUT_DIR").map(PathBuf::from)?;
     let json_rpc_methods_rs = "src/methods.rs";
     println!("cargo:rerun-if-changed={json_rpc_methods_rs}");
-    let trait_names = ["Rpc"];
+    let mut trait_names = vec!["Rpc"];
+    if env::var("CARGO_CFG_ZCASH_UNSTABLE")
+        .is_ok_and(|cfg| cfg.split(',').any(|value| value == "nu8"))
+    {
+        trait_names.push("Nu8Rpc");
+    }
     openrpsee::generate_openrpc(json_rpc_methods_rs, &trait_names, false, &out_dir)?;
 
     Ok(())
