@@ -6,7 +6,10 @@ use color_eyre::eyre::{eyre, Context, Result};
 use tempfile::TempDir;
 use zebra_chain::{
     block::{self, Block, Height},
-    parameters::{testnet::ConfiguredActivationHeights, Network, NetworkUpgrade},
+    parameters::{
+        testnet::{ConfiguredActivationHeights, RegtestParameters},
+        Network, NetworkUpgrade,
+    },
     serialization::{ZcashDeserializeInto, ZcashSerialize},
 };
 use zebra_node_services::rpc_client::RpcRequestClient;
@@ -27,6 +30,8 @@ const ACTIVATION: u32 = 10;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 const TEST_TIMEOUT: Duration = Duration::from_secs(480);
+
+mod transparent;
 
 struct Node {
     child: TestChild<TempDir>,
@@ -105,14 +110,20 @@ impl Node {
         .wrap_err_with(|| format!("node {} did not connect to its loopback seed", self.p2p))?
     }
 
-    async fn assert_block(&self, height: u32, hash: block::Hash) -> Result<()> {
-        let block = self
-            .rpc
+    async fn block_at(&self, height: u32) -> Result<Arc<Block>> {
+        self.rpc
             .get_block(i32::try_from(height)?)
             .await
             .map_err(|err| eyre!(err))?
-            .ok_or_else(|| eyre!("missing block at height {height}"))?;
-        assert_eq!(block.hash(), hash, "best chain at height {height}");
+            .ok_or_else(|| eyre!("missing block at height {height}"))
+    }
+
+    async fn assert_block(&self, height: u32, hash: block::Hash) -> Result<()> {
+        assert_eq!(
+            self.block_at(height).await?.hash(),
+            hash,
+            "best chain at height {height}"
+        );
         Ok(())
     }
 
@@ -121,9 +132,13 @@ impl Node {
         network: &Network,
         expected_height: u32,
     ) -> Result<block::Hash> {
-        let (mut block, height) = self.rpc.block_from_template(network).await?;
+        let (block, height) = self.rpc.block_from_template(network).await?;
         assert_eq!(height, Height(expected_height));
-        assert_eq!(block.coinbase_height(), Some(height));
+        self.submit_proposal(block, expected_height).await
+    }
+
+    async fn submit_proposal(&self, mut block: Block, expected_height: u32) -> Result<block::Hash> {
+        assert_eq!(block.coinbase_height(), Some(Height(expected_height)));
         if expected_height >= ACTIVATION {
             assert_eq!(block.transactions[0].version(), 7);
         } else {
@@ -168,8 +183,17 @@ async fn configured_testnet() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest() -> Result<()> {
     let _init_guard = zebra_test::init();
-    let network = Network::new_regtest(
-        ConfiguredActivationHeights {
+    tokio::time::timeout(
+        TEST_TIMEOUT,
+        two_node_activation(regtest_config(false)?, None),
+    )
+    .await
+    .wrap_err("NU8 Regtest scenario timed out")?
+}
+
+fn regtest_config(allow_unshielded_coinbase_spends: bool) -> Result<ZebradConfig> {
+    let network = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
             canopy: Some(1),
             nu5: Some(2),
             nu6: Some(3),
@@ -179,9 +203,10 @@ async fn regtest() -> Result<()> {
             nu7: Some(7),
             nu8: Some(ACTIVATION),
             ..Default::default()
-        }
-        .into(),
-    );
+        },
+        should_allow_unshielded_coinbase_spends: allow_unshielded_coinbase_spends.then_some(true),
+        ..Default::default()
+    });
     let mut config = os_assigned_rpc_port_config(false, &network)?;
     config.network.cache_dir = false.into();
     config.network.peerset_initial_target_size = 1;
@@ -190,9 +215,7 @@ async fn regtest() -> Result<()> {
     config.state.ephemeral = false;
     config.state.debug_skip_non_finalized_state_backup_task = true;
 
-    tokio::time::timeout(TEST_TIMEOUT, two_node_activation(config, None))
-        .await
-        .wrap_err("NU8 Regtest scenario timed out")?
+    Ok(config)
 }
 
 async fn two_node_activation(config: ZebradConfig, genesis: Option<Block>) -> Result<()> {

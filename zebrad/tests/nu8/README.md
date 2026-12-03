@@ -20,7 +20,11 @@ The tests run the same two-node scenario on genuinely configured Testnet and on 
 4. Restart A from its own state and reconnect it to the still-running B. Require B to switch to A's activation block and then follow a newly submitted post-NU8 block without submitting anything to B.
 5. Start an empty replacement observer and require it to fetch the winning chain through NU8 over P2P.
 
-The fixture uses the synchronous non-finalized state backup debug option so a recently observed tip is on disk when a test child stops. The tests exercise v7 coinbase generation, block propagation, and an activation-branch reorg; they are not evidence of non-coinbase v7 fixture coverage or of PoW-enabled mining interoperability.
+The activation fixture uses the synchronous non-finalized state backup debug option so a recently observed tip is on disk when a test child stops.
+
+The separate `regtest_signed_spend` test mines a v7 coinbase to a deterministic test key, waits for its UTXO to mature, and builds a v7 P2PKH spend with the pinned SDK. It checks RPC rejection of a truncated transaction and a transaction with the same txid but a disallowed signature hash type. It submits the valid spend to node A only, requires it to enter both mempools, and checks that B includes the exact transaction bytes in a valid block and both nodes remove the mined transaction from their mempools. It uses the Regtest-only opt-in for unshielded coinbase spends; configured Testnet retains the shielding rule. The fixture key is public and must not be used on a shared network.
+
+These tests do not demonstrate shielded non-coinbase transactions or PoW-enabled mining interoperability.
 
 ## Manual local configured Testnet
 
