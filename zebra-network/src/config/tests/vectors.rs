@@ -429,15 +429,6 @@ fn nu8_configuration_roundtrips_and_isolates_custom_testnet() {
         .unwrap_err()
         .to_string()
         .contains("cannot use default initial peers"));
-    let uses_public_checkpoints = custom_testnet.replace(
-        "[testnet_parameters]\n",
-        "[testnet_parameters]\ncheckpoints = true\n",
-    );
-    assert!(toml::from_str::<Config>(&uses_public_checkpoints)
-        .unwrap_err()
-        .to_string()
-        .contains("public Testnet checkpoints must end before NU8 activation"));
-
     let regtest = format!("network = 'Regtest'\n{ACTIVATIONS}");
     for (source, directory) in [
         (custom_testnet, "privatenu8-1d2af808"),
@@ -465,6 +456,80 @@ fn nu8_configuration_roundtrips_and_isolates_custom_testnet() {
         let decoded: Config = toml::from_str(&serialized).unwrap();
         assert_eq!(decoded.network, config.network);
         assert_eq!(decoded.initial_testnet_peers, config.initial_testnet_peers);
+    }
+}
+
+#[cfg(zcash_unstable = "nu8")]
+#[test]
+fn nu8_rejects_public_checkpoints_from_all_config_sources() {
+    let public = Network::new_default_testnet();
+    let (height, hash) = public.checkpoint_list().iter_cloned().nth(1).unwrap();
+    let regtest = Network::new_regtest(Default::default());
+    let custom_hash = zebra_chain::block::Hash([1; 32]);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("checkpoints.txt");
+    let file = toml::Value::String(path.to_str().unwrap().to_owned());
+
+    const PUBLIC_ERROR: &str = "cannot use public Testnet checkpoints beyond genesis";
+    const GENESIS_ERROR: &str = "first checkpoint hash must match genesis hash";
+    for (kind, genesis) in [
+        ("Testnet", public.genesis_hash()),
+        ("Regtest", regtest.genesis_hash()),
+    ] {
+        let config_with = |activation: Height, checkpoints: &str| {
+            toml::from_str::<Config>(&format!(
+                "network = '{kind}'\n\
+                 initial_testnet_peers = []\n\
+                 [testnet_parameters]\n\
+                 network_magic = [29, 42, 248, 8]\n\
+                 slow_start_interval = 0\n\
+                 funding_streams = []\n\
+                 lockbox_disbursements = []\n\
+                 checkpoints = {checkpoints}\n\
+                 [testnet_parameters.activation_heights]\n\
+                 Canopy = 1\n\
+                 NU8 = {}\n",
+                activation.0,
+            ))
+        };
+        let assert_rejected = |activation, checkpoints: &str, expected: &str| {
+            let error = config_with(activation, checkpoints)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{kind}, {checkpoints}: {error}");
+        };
+        let inline = |height: Height, hash| format!("[[0, '{genesis}'], [{}, '{hash}']]", height.0);
+
+        // The copied public checkpoint is rejected at activation and before it, even with
+        // this network's correct genesis supplied in the file or inline list.
+        std::fs::write(&path, format!("0 {genesis}\n{} {hash}\n", height.0)).unwrap();
+        for activation in [height, height.next().unwrap()] {
+            let expected_builtin = if kind == "Regtest" {
+                GENESIS_ERROR
+            } else {
+                PUBLIC_ERROR
+            };
+            assert_rejected(activation, "true", expected_builtin);
+            assert_rejected(activation, &file.to_string(), PUBLIC_ERROR);
+            assert_rejected(activation, &inline(height, hash), PUBLIC_ERROR);
+        }
+
+        // Changing the claimed height of the copied hash cannot bypass the check.
+        assert_rejected(height, &inline(height.next().unwrap(), hash), PUBLIC_ERROR);
+        if kind == "Regtest" {
+            let public_genesis = public.genesis_hash();
+            assert_rejected(height, &format!("[[0, '{public_genesis}']]"), GENESIS_ERROR);
+        }
+
+        // Chain-specific files and inline lists are still supported beyond genesis.
+        std::fs::write(&path, format!("0 {genesis}\n{} {custom_hash}\n", height.0)).unwrap();
+        for checkpoints in [file.to_string(), inline(height, custom_hash)] {
+            let config = config_with(height, &checkpoints).unwrap();
+            assert_eq!(
+                config.network.checkpoint_list().hash(height),
+                Some(custom_hash)
+            );
+        }
     }
 }
 

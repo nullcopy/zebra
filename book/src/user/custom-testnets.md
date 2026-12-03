@@ -64,8 +64,11 @@ Regtest. Omit `NU8` to leave it disabled. Earlier upgrades omitted from the
 schedule follow the usual implicit activation rules: set `NU7` separately to
 run blocks under NU7 before NU8. NU8 is not scheduled on either public network.
 For a configured Testnet, use distinct wire magic, private peers, and checkpoint
-data for that chain. The built-in public Testnet checkpoint list, selected with
-`checkpoints = true`, must end before the configured NU8 activation.
+data for that chain. On any NU8 network, checkpoints must start with that
+network's genesis hash. Do not use the built-in public Testnet checkpoint list
+(`checkpoints = true`) or copy public Testnet checkpoint hashes beyond genesis
+into a file or an inline list, even for heights before NU8 activation. A
+genesis-only or custom checkpoint list is supported.
 
 ## Usage
 

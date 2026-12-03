@@ -997,13 +997,32 @@ impl ParametersBuilder {
         self.with_checkpoints(ConfiguredCheckpoints::Default(false))
     }
 
-    /// Public Testnet's checkpointed blocks do not follow experimental NU8 rules.
+    /// Experimental NU8 networks must use checkpoints for their own chain.
     #[cfg(zcash_unstable = "nu8")]
     fn check_nu8_checkpoints(&self) -> Result<(), ParametersBuilderError> {
-        if Arc::ptr_eq(&self.checkpoints, &TESTNET_CHECKPOINT_LIST)
-            && self.activation_heights.iter().any(|(&height, &upgrade)| {
-                upgrade == NetworkUpgrade::Nu8 && height <= self.checkpoints.max_height()
-            })
+        use std::collections::HashSet;
+
+        static PUBLIC_CHECKPOINT_HASHES: LazyLock<HashSet<block::Hash>> = LazyLock::new(|| {
+            TESTNET_CHECKPOINT_LIST
+                .iter_cloned()
+                .map(|(_, hash)| hash)
+                .collect()
+        });
+
+        if !self
+            .activation_heights
+            .values()
+            .any(|&nu| nu == NetworkUpgrade::Nu8)
+        {
+            return Ok(());
+        }
+        if self.checkpoints.hash(Height::MIN) != Some(self.genesis_hash) {
+            return Err(ParametersBuilderError::CheckpointGenesisMismatch);
+        }
+        if self
+            .checkpoints
+            .iter_cloned()
+            .any(|(height, hash)| height > Height::MIN && PUBLIC_CHECKPOINT_HASHES.contains(&hash))
         {
             return Err(ParametersBuilderError::PublicTestnetCheckpointsAtNu8);
         }

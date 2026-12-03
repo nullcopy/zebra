@@ -137,9 +137,9 @@ pub enum ParametersBuilderError {
     #[non_exhaustive]
     InsufficientCheckpointCoverage,
 
-    /// The public Testnet checkpoint list reaches the experimental activation.
+    /// An NU8 network uses a public Testnet checkpoint beyond genesis.
     #[cfg(zcash_unstable = "nu8")]
-    #[error("public Testnet checkpoints must end before NU8 activation; configure checkpoints for this chain")]
+    #[error("configured NU8 networks cannot use public Testnet checkpoints beyond genesis; configure checkpoints for this chain")]
     #[non_exhaustive]
     PublicTestnetCheckpointsAtNu8,
 
