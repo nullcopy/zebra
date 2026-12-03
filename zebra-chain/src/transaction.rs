@@ -1395,7 +1395,7 @@ impl Transaction {
             compat::lock_time_to_u32(&lock_time),
             expiry_height.into(),
             delta,
-            Self::test_transparent_bundle(inputs, outputs),
+            Self::transparent_bundle_from(inputs, outputs),
             None,
             None,
             None,
@@ -1451,7 +1451,7 @@ impl Transaction {
             0,
             coinbase.block_height(),
             deltas,
-            Self::test_transparent_bundle(vec![], outputs),
+            Self::transparent_bundle_from(vec![], outputs),
             None,
             None,
             None,
@@ -1468,19 +1468,6 @@ impl Transaction {
         .expect("test_v7_coinbase requires locally valid components")
     }
 
-    fn test_transparent_bundle(
-        inputs: Vec<transparent::Input>,
-        outputs: Vec<transparent::Output>,
-    ) -> Option<compat::TransparentBundle> {
-        let vin: Vec<_> = inputs.iter().map(compat::input_to_txin).collect();
-        let vout: Vec<_> = outputs.iter().map(compat::output_to_txout).collect();
-        (!vin.is_empty() || !vout.is_empty()).then_some(zcash_transparent::bundle::Bundle {
-            vin,
-            vout,
-            authorization: zcash_transparent::bundle::Authorized,
-        })
-    }
-
     fn build_transparent(
         version: zcash_primitives::transaction::TxVersion,
         branch_id: zcash_protocol::consensus::BranchId,
@@ -1494,7 +1481,7 @@ impl Transaction {
             branch_id,
             lock_time,
             expiry_height,
-            Self::test_transparent_bundle(inputs, outputs),
+            Self::transparent_bundle_from(inputs, outputs),
             None,
             None,
             None,
@@ -1573,7 +1560,7 @@ impl Transaction {
     fn transparent_bundle_from(
         inputs: Vec<transparent::Input>,
         outputs: Vec<transparent::Output>,
-    ) -> Option<zcash_transparent::bundle::Bundle<zcash_transparent::bundle::Authorized>> {
+    ) -> Option<compat::TransparentBundle> {
         let vin: Vec<_> = inputs.iter().map(compat::input_to_txin).collect();
         let vout: Vec<_> = outputs.iter().map(compat::output_to_txout).collect();
 

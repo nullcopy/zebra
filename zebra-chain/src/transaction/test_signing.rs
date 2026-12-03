@@ -176,6 +176,6 @@ impl Transaction {
         )
         .freeze()?;
 
-        Ok(Self(signed_tx))
+        Ok(Self::from_supported(signed_tx)?)
     }
 }
