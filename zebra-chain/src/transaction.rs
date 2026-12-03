@@ -117,9 +117,11 @@ impl Transaction {
         }
     }
 
-    /// Compute the sighash for this transaction.
+    /// Compute a transparent or pre-V7 shielded signature hash for this transaction.
     ///
-    /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID.
+    /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID
+    /// or the signature context is invalid. For V7 shielded signatures, use the pool-specific
+    /// methods on [`SigHasher`].
     pub fn sighash(
         &self,
         network_upgrade: NetworkUpgrade,
@@ -128,7 +130,7 @@ impl Transaction {
         input_index_script_code: Option<(usize, Vec<u8>)>,
     ) -> Result<sighash::SigHash, Error> {
         let hasher = sighash::SigHasher::new(self, network_upgrade, all_previous_outputs)?;
-        Ok(hasher.sighash(hash_type, input_index_script_code))
+        hasher.try_sighash(hash_type, input_index_script_code)
     }
 
     /// Returns a [`SigHasher`] for this transaction.

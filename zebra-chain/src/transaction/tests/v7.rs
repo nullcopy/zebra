@@ -10,8 +10,9 @@ use zcash_protocol::{
 use crate::{
     amount::Amount,
     block::{Block, Height, MAX_BLOCK_BYTES},
+    parameters::NetworkUpgrade,
     serialization::{ZcashDeserialize, ZcashDeserializeWithContext, ZcashSerialize},
-    transaction::{CoinbaseBundle, Hash, LockTime, Transaction, TxVersion, UnminedTxId},
+    transaction::{CoinbaseBundle, Hash, HashType, LockTime, Transaction, TxVersion, UnminedTxId},
     transparent::{Input, OutPoint, Output, Script},
 };
 
@@ -41,10 +42,7 @@ fn coinbase_vector_round_trips_and_matches_pinned_digests() {
         assert_eq!(tx.zcash_serialize_to_vec().unwrap(), wire);
         assert_eq!(tx.tx_version(), TxVersion::V7);
         assert_eq!(tx.version(), 7);
-        assert_eq!(
-            tx.network_upgrade(),
-            Some(crate::parameters::NetworkUpgrade::Nu8)
-        );
+        assert_eq!(tx.network_upgrade(), Some(NetworkUpgrade::Nu8));
         assert_eq!(
             hex::encode(tx.hash().0),
             "928cbb46eeca5d708e928f5c8c12bbedb34fba9e2bf61d8c5acf2c7dfff14bb9",
@@ -204,6 +202,43 @@ fn transparent_lock_time_and_witnessed_id_are_preserved() {
     invalid_expiry.set_expiry_height(Height::MAX);
     let bytes = invalid_expiry.zcash_serialize_to_vec().unwrap();
     assert!(Transaction::zcash_deserialize(bytes.as_slice()).is_err());
+}
+
+#[test]
+fn transaction_sighash_rejects_invalid_v7_contexts() {
+    let lock_script = Script::new(&[0x51]);
+    let previous_outputs = Arc::new(vec![Output::new(
+        Amount::try_from(11).unwrap(),
+        lock_script.clone(),
+    )]);
+    let tx = Transaction::test_v7(
+        vec![Input::PrevOut {
+            outpoint: OutPoint {
+                hash: Hash([1; 32]),
+                index: 0,
+            },
+            unlock_script: Script::new(&[]),
+            sequence: u32::MAX,
+        }],
+        vec![Output::new(Amount::try_from(10).unwrap(), lock_script)],
+        LockTime::unlocked(),
+        Height(100),
+        Amount::try_from(1).unwrap(),
+    );
+
+    let sighash = |hash_type, index: Option<usize>| {
+        tx.sighash(
+            NetworkUpgrade::Nu8,
+            hash_type,
+            Arc::clone(&previous_outputs),
+            index.map(|index| (index, vec![0x51])),
+        )
+    };
+    assert!(sighash(HashType::ALL, Some(0)).is_ok());
+    assert!(sighash(HashType::ALL, Some(1)).is_err());
+    assert!(sighash(HashType::ALL, Some(usize::from(u16::MAX) + 1)).is_err());
+    assert!(sighash(HashType::ALL, None).is_err());
+    assert!(sighash(HashType::NONE, Some(0)).is_err());
 }
 
 #[test]
