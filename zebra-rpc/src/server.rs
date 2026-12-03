@@ -150,6 +150,20 @@ impl RpcServer {
         let http_middleware = tower::ServiceBuilder::new().layer(http_middleware_layer);
 
         let rpc = rpc.into_rpc();
+        #[cfg(zcash_unstable = "nu8")]
+        let rpc = {
+            #[derive(serde::Deserialize)]
+            struct DecodeRawTransactionParams {
+                hexstring: String,
+            }
+
+            let mut rpc = rpc;
+            rpc.register_method("decoderawtransaction", |params, ctx, _| {
+                let params: DecodeRawTransactionParams = params.parse()?;
+                ctx.decode_raw_transaction(&params.hexstring)
+            })?;
+            rpc
+        };
         let registered_methods: Arc<HashSet<_>> = Arc::new(rpc.method_names().collect());
         let traced_methods = registered_methods.clone();
 

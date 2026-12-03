@@ -1298,6 +1298,31 @@ where
         &self.network
     }
 
+    /// Decodes transaction bytes without submitting them or looking up chain context.
+    #[cfg(zcash_unstable = "nu8")]
+    pub(crate) fn decode_raw_transaction(&self, hexstring: &str) -> Result<TransactionObject> {
+        let bytes =
+            Vec::from_hex(hexstring).map_error(server::error::LegacyCode::Deserialization)?;
+        let mut remaining = bytes.as_slice();
+        let tx = Transaction::zcash_deserialize(&mut remaining)
+            .map_error(server::error::LegacyCode::Deserialization)?;
+        remaining.is_empty().then_some(()).ok_or_error(
+            server::error::LegacyCode::Deserialization,
+            "Trailing bytes after transaction",
+        )?;
+        let txid = tx.hash();
+        Ok(TransactionObject::from_transaction(
+            Arc::new(tx),
+            None,
+            None,
+            &self.network,
+            None,
+            None,
+            None,
+            txid,
+        ))
+    }
+
     /// Sets the estimated end of support height reported by the `getdeprecationinfo` RPC.
     ///
     /// When unset, or set to `None`, `getdeprecationinfo` omits the `end_of_service` object.
@@ -1595,8 +1620,17 @@ where
         // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/rawtransaction.cpp#L1259-L1260>
         let raw_transaction_bytes = Vec::from_hex(raw_transaction_hex)
             .map_error(server::error::LegacyCode::Deserialization)?;
-        let raw_transaction = Transaction::zcash_deserialize(&*raw_transaction_bytes)
+        let mut remaining = raw_transaction_bytes.as_slice();
+        let raw_transaction = Transaction::zcash_deserialize(&mut remaining)
             .map_error(server::error::LegacyCode::Deserialization)?;
+        #[cfg(zcash_unstable = "nu8")]
+        (raw_transaction.tx_version() != zcash_primitives::transaction::TxVersion::V7
+            || remaining.is_empty())
+        .then_some(())
+        .ok_or_error(
+            server::error::LegacyCode::Deserialization,
+            "Trailing bytes after v7 transaction",
+        )?;
 
         let transaction_hash = raw_transaction.hash();
 
@@ -1735,7 +1769,7 @@ where
             // below: issuing this read while those requests are in flight would contend with them
             // for a bounded `read_state` buffer's slot and deadlock, because `futs` is not polled
             // while this future is awaited. A spent output not found in the best chain is absent
-            // from the map, so its input gets no `prevout` and its transaction gets no `fee`.
+            // from the map, so its input gets no `prevout`; pre-v7 transactions also lose `fee`.
             let spent_outputs = if verbosity == 3 {
                 let response = self
                     .read_state
@@ -3029,9 +3063,8 @@ where
 
         // - Processing fetched data to create a transaction template
         //
-        // Apart from random weighted transaction selection,
-        // the template only depends on the previously fetched data.
-        // This processing never fails.
+        // Apart from random weighted transaction selection, the template only depends on the
+        // previously fetched data.
 
         tracing::debug!(
             mempool_tx_hashes = ?mempool_txs
@@ -3056,7 +3089,8 @@ where
             mempool_tx_deps,
             Some(&coinbase_cache),
             parent_nsm_value_balance,
-        );
+        )
+        .map_misc_error()?;
 
         tracing::debug!(
             selected_mempool_tx_hashes = ?mempool_txs
@@ -3076,7 +3110,8 @@ where
             server_long_poll_id,
             mempool_txs,
             submit_old,
-        );
+        )
+        .map_misc_error()?;
         metrics::histogram!("rpc.getblocktemplate.build.duration_seconds")
             .record(build_started.elapsed().as_secs_f64());
 

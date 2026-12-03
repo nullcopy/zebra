@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Added
+body: Added experimental NU8 support for ZIP 248 transaction decoding, verbose transaction responses, and v7 mining templates.
+time: 2026-12-02T22:06:00Z

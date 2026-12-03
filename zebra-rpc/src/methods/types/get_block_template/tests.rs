@@ -160,7 +160,8 @@ fn template_reports_selected_transaction_dependencies() {
         dependencies,
         None,
         Some(Amount::zero()),
-    );
+    )
+    .unwrap();
     let chain_info = GetBlockTemplateChainInfo {
         expected_difficulty: CompactDifficulty::from(ExpandedDifficulty::from(U256::one())),
         chain_value_pools: Default::default(),
@@ -186,7 +187,8 @@ fn template_reports_selected_transaction_dependencies() {
         long_poll_id,
         selected,
         None,
-    );
+    )
+    .unwrap();
     let [parent_index, child_index] = [parent_hash, child_hash].map(|hash| {
         template
             .transactions
@@ -688,6 +690,270 @@ fn coinbase_fee_metadata_matches_collected_fees() {
             assert_eq!(paid - subsidy, collected);
             assert_eq!(template.fee.zatoshis(), -collected);
         }
+    }
+}
+
+#[cfg(zcash_unstable = "nu8")]
+#[test]
+fn nu8_coinbase_reports_wire_metadata_and_contextual_amounts() {
+    use std::sync::Arc;
+
+    use zcash_primitives::transaction::{zip248::BundleType, TxVersion};
+    use zebra_chain::{
+        amount::NonNegative,
+        parameters::{
+            subsidy::{block_subsidy_with_parent_nsm_value_balance, funding_stream_values},
+            testnet::RegtestParameters,
+        },
+        serialization::ZcashSerialize,
+    };
+
+    use super::CoinbaseCache;
+    use crate::{client::TransactionObject, config::mining::Config};
+
+    let net = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu6_3: Some(1),
+            nu7: Some(9),
+            nu8: Some(12),
+            ..Default::default()
+        },
+        funding_streams: Some(vec![ConfiguredFundingStreams {
+            height_range: Some(Height(9)..Height(30)),
+            recipients: Some(vec![ConfiguredFundingStreamRecipient {
+                receiver: Deferred,
+                numerator: 12,
+                addresses: None,
+            }]),
+        }]),
+        nsm_reissuance_height: Some(Height(12)),
+        ..Default::default()
+    });
+    let miner = MinerParams::new(
+        &net,
+        Config {
+            miner_address: Some(
+                default_miner_address(net.kind(), &MinerAddressType::Transparent)
+                    .parse()
+                    .unwrap(),
+            ),
+            extra_coinbase_data: Some("/pool/".to_string().try_into().unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let decode = |template: &TransactionTemplate<_>| -> Transaction {
+        template.data.as_ref().zcash_deserialize_into().unwrap()
+    };
+    let legacy = TransactionTemplate::new_coinbase(&net, Height(11), &miner, Amount::zero())
+        .expect("NU7 has not begun NSM reissuance");
+    let legacy_tx = decode(&legacy);
+    assert_eq!(legacy_tx.tx_version(), TxVersion::V6);
+    assert_eq!(legacy_tx.inputs().len(), 1);
+    let render = |tx: Transaction| {
+        let txid = tx.hash();
+        serde_json::to_value(TransactionObject::from_transaction(
+            Arc::new(tx),
+            None,
+            None,
+            &net,
+            None,
+            None,
+            None,
+            txid,
+        ))
+        .unwrap()
+    };
+    let legacy_json = render(legacy_tx);
+    assert!(legacy_json["vin"][0].get("coinbase").is_some());
+    assert!(legacy_json.get("coinbase").is_none());
+    assert!(legacy_json.get("valuePoolDeltas").is_none());
+    assert!(legacy_json.get("consensusBranchId").is_none());
+    assert!(serde_json::to_value(legacy)
+        .unwrap()
+        .get("grossFeeZat")
+        .is_none());
+
+    let height = Height(12);
+    assert!(TransactionTemplate::new_coinbase(&net, height, &miner, Amount::zero()).is_err());
+    let parent = Amount::<NonNegative>::try_from(2_000_000_000u64).unwrap();
+    let subsidy = block_subsidy_with_parent_nsm_value_balance(height, &net, parent).unwrap();
+    let lockbox = funding_stream_values(height, &net, subsidy).unwrap()[&Deferred];
+    assert!(!lockbox.is_zero());
+    let cache = CoinbaseCache::default();
+    cache.select(height, Some(parent));
+
+    // A 1- and 2-zatoshi gross fee pay the same miner share, but must never share a cache entry.
+    // 20,002 zatoshis models two 10,001-zatoshi fees, which must be rounded once in aggregate.
+    for (gross, net_fees) in [(0, 0), (1, 1), (2, 1), (20_002, 8_001)] {
+        let fee = Amount::try_from(gross).unwrap();
+        assert!(cache.get(height, fee, Some(parent)).is_none());
+        let template = TransactionTemplate::new_coinbase_with_parent_pools(
+            &net,
+            height,
+            &miner,
+            fee,
+            Some(parent),
+        )
+        .expect("valid NU8 coinbase");
+        cache.store(height, fee, Some(parent), template.clone());
+        let coinbase = decode(&template);
+        assert!(coinbase.is_coinbase());
+        assert_eq!(coinbase.tx_version(), TxVersion::V7);
+        assert!(coinbase.inputs().is_empty());
+        assert_eq!(coinbase.hash(), template.hash);
+        assert_eq!(coinbase.auth_digest(), Some(template.auth_digest));
+        assert_eq!(
+            coinbase.zcash_serialize_to_vec().unwrap(),
+            template.data.as_ref()
+        );
+        let paid = coinbase.outputs()[0].value.zatoshis();
+        assert_eq!(paid, subsidy.zatoshis() - lockbox.zatoshis() + net_fees);
+        assert_eq!(template.fee.zatoshis(), -net_fees);
+        let template_json = serde_json::to_value(&template).unwrap();
+        assert_eq!(template_json["grossFeeZat"], gross);
+        let json = render(coinbase);
+        assert_eq!(json["vin"], serde_json::json!([]));
+        assert_eq!(json["hex"], template_json["data"]);
+        assert_eq!(json["coinbase"]["blockHeight"], height.0);
+        assert_eq!(json["coinbase"]["blockSubsidyZat"], subsidy.zatoshis());
+        assert_eq!(json["coinbase"]["lockboxValueZat"], lockbox.zatoshis());
+        assert_eq!(json["coinbase"]["coinbaseData"], hex::encode("🦓: /pool/"));
+        assert_eq!(json["coinbase"]["minerSignals"], serde_json::json!([]));
+        assert!(json["coinbase"].get("pollDigest").is_none());
+        let deltas = json["valuePoolDeltas"].as_array().unwrap();
+        let delta = |bundle_type: BundleType| {
+            deltas
+                .iter()
+                .find(|entry| entry["bundleType"] == bundle_type.to_u64())
+                .map(|entry| {
+                    assert_eq!(entry["bundleVariant"], 0);
+                    entry["valueZat"].as_i64().unwrap()
+                })
+        };
+        assert_eq!(delta(BundleType::FEE), (gross != 0).then_some(gross));
+        assert_eq!(
+            delta(BundleType::COINBASE),
+            Some(subsidy.zatoshis() - lockbox.zatoshis() - (gross - net_fees))
+        );
+        assert_eq!(delta(BundleType::TRANSPARENT), Some(-paid));
+    }
+}
+
+/// A v7 sizing coinbase can omit payout, fee, and coinbase deltas that a fee-bearing
+/// coinbase needs to encode.
+#[cfg(zcash_unstable = "nu8")]
+#[test]
+fn nu8_coinbase_with_zero_subsidy_reserves_fee_delta_bytes() {
+    use zcash_primitives::transaction::zip248::BundleType;
+    use zcash_transparent::address::TransparentAddress;
+    use zebra_chain::{
+        block::{Header, MAX_BLOCK_BYTES},
+        parameters::subsidy::scheduled_block_subsidy,
+    };
+
+    let net = Network::new_regtest(
+        ConfiguredActivationHeights {
+            nu6_3: Some(1),
+            nu7: Some(9),
+            nu8: Some(12),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let height = Height(30_000);
+    let parent = Some(Amount::zero());
+    assert!(scheduled_block_subsidy(height, &net).unwrap().is_zero());
+    let miner = MinerParams::from(Address::from(TransparentAddress::PublicKeyHash([0x7e; 20])));
+    let build_coinbase = |fee| {
+        TransactionTemplate::new_coinbase_with_parent_pools(&net, height, &miner, fee, parent)
+            .expect("valid NU8 coinbase")
+    };
+
+    let mut candidate = Network::Mainnet
+        .unmined_transactions_in_blocks(..)
+        .next()
+        .unwrap();
+    let sizing = build_coinbase(Amount::zero());
+    let with_fees = build_coinbase(candidate.miner_fee);
+    let coinbase: Transaction = with_fees.data.as_ref().zcash_deserialize_into().unwrap();
+    assert!(
+        i64::from(
+            coinbase
+                .value_pool_deltas()
+                .zec_value(BundleType::COINBASE)
+                .unwrap()
+        ) < 0
+    );
+    assert_eq!(
+        with_fees.data.as_ref().len(),
+        sizing.data.as_ref().len() + 30
+    );
+
+    // The coinbase with fees must fit within the limit that selection enforces. The
+    // zero-fee coinbase alone would underestimate the space needed by 30 bytes.
+    let budget = usize::try_from(MAX_BLOCK_BYTES).unwrap()
+        - Header::serialized_size(&net)
+        - super::zip317::max_transaction_count_size()
+        - with_fees.data.as_ref().len();
+    let select = |candidate| {
+        super::zip317::select_mempool_transactions(
+            &net,
+            height,
+            &miner,
+            vec![candidate],
+            Default::default(),
+            None,
+            parent,
+        )
+        .unwrap()
+    };
+    candidate.transaction.size = budget;
+    assert_eq!(select(candidate.clone()).len(), 1);
+    candidate.transaction.size += 1;
+    assert!(select(candidate).is_empty());
+}
+
+#[cfg(zcash_unstable = "nu8")]
+#[test]
+fn nu8_coinbase_pays_sapling_and_ironwood_receivers() {
+    use zcash_primitives::transaction::TxVersion;
+
+    let net = Network::new_regtest(
+        ConfiguredActivationHeights {
+            nu6_3: Some(1),
+            nu7: Some(9),
+            nu8: Some(12),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let height = Height(12);
+    for (kind, sapling) in [
+        (MinerAddressType::Sapling, true),
+        (MinerAddressType::Unified, false),
+    ] {
+        let miner = MinerParams::from(
+            Address::decode(&net, default_miner_address(net.kind(), &kind)).unwrap(),
+        );
+        let template = TransactionTemplate::new_coinbase_with_parent_pools(
+            &net,
+            height,
+            &miner,
+            Amount::try_from(10_001).unwrap(),
+            Some(Amount::zero()),
+        )
+        .expect("valid shielded NU8 coinbase");
+        let tx: Transaction = template.data.as_ref().zcash_deserialize_into().unwrap();
+        assert_eq!(tx.tx_version(), TxVersion::V7);
+        assert!(tx.is_coinbase());
+        assert!(tx.inputs().is_empty());
+        assert!(tx.outputs().is_empty());
+        assert_eq!(tx.has_sapling_shielded_data(), sapling);
+        assert_eq!(tx.has_ironwood_shielded_data(), !sapling);
+        assert!(!tx.has_orchard_shielded_data());
+        zebra_consensus::transaction::check::coinbase_outputs_are_decryptable(&tx, &net, height)
+            .expect("shielded payout is recoverable with the all-zero outgoing viewing key");
     }
 }
 

@@ -3279,7 +3279,7 @@ async fn rpc_nsm_subsidy_and_same_height_templates_follow_parent_reserve() {
                 std::iter::empty(),
             )
             .generate_id();
-            let _ = types::get_block_template::zip317::select_mempool_transactions(
+            types::get_block_template::zip317::select_mempool_transactions(
                 &network,
                 height,
                 &miner,
@@ -3287,7 +3287,8 @@ async fn rpc_nsm_subsidy_and_same_height_templates_follow_parent_reserve() {
                 Default::default(),
                 Some(&cache),
                 Some(pools.nsm_amount()),
-            );
+            )
+            .unwrap();
             let make_template = |fees: i64| {
                 let mut transaction = Mainnet
                     .unmined_transactions_in_blocks(..)
@@ -3303,6 +3304,7 @@ async fn rpc_nsm_subsidy_and_same_height_templates_follow_parent_reserve() {
                     vec![(0, transaction)],
                     None,
                 )
+                .unwrap()
             };
             // Three and four zatoshis have the same miner share. Returning to three exercises
             // a cached response without confusing the gross fee with the coinbase payout.
@@ -4314,6 +4316,7 @@ async fn getblocktemplate_long_poll_expires_once() {
                 vec![],
                 None,
             )
+            .unwrap()
         };
         let template = make_template(&chain_info);
         if cached {
@@ -6323,6 +6326,7 @@ fn template_extending(net: &Network, tip_height: Height, tip_hash: Hash) -> Bloc
         vec![],
         None,
     )
+    .unwrap()
 }
 
 /// A contended address book must not prevent other RPC runtime tasks from progressing.

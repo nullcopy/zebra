@@ -61,7 +61,7 @@ If `miner_address` is a Unified Address with more than one receiver, Zebra sends
 
 [#extra-coinbase-data]: #extra-coinbase-data
 
-Zebra prepends a `🦓` marker to the coinbase input of every block it builds. Setting `extra_coinbase_data` adds your own tag (such as a pool name) after it, separated by `": "`:
+Zebra prepends a `🦓` marker to the coinbase data of every block it builds. Setting `extra_coinbase_data` adds your own tag (such as a pool name) after it, separated by `": "`:
 
 ```toml
 [mining]
@@ -71,11 +71,13 @@ extra_coinbase_data = "/MyPoolName/"
 
 How it's used:
 
-- Inserted into the coinbase input script, after the block height, `🦓` marker, and `": "` separator.
+- In a legacy coinbase, the data is pushed onto the coinbase input script after the block height.
+  In a v7 coinbase, the data is stored as raw bytes in the coinbase bundle, with no transparent input.
 - Limited to 86 bytes. If exceeded, Zebra refuses to start.
 - Optional. If unset, the block still carries the `🦓` marker, just no extra data.
 
-You can confirm the marker is applied by calling `getblocktemplate` and checking the `coinbasetxn.data` field (see [Testing the setup](#testing-the-setup)): after the height bytes you'll see the `🦓` marker (`f0 9f a6 93`), then — if `extra_coinbase_data` is set — the `": "` separator (`3a 20`) and your text.
+The `coinbasetxn.data` field in `getblocktemplate` includes the `🦓` marker (`f0 9f a6 93`),
+then — if `extra_coinbase_data` is set — the `": "` separator (`3a 20`) and your text.
 
 ### Miner memo
 
@@ -244,6 +246,25 @@ verification of the block's transactions that are in the mempool. For those tran
 checks the rules that depend on the block, such as expiry heights and lock times, and the state
 still checks their spends. Zebra verifies the block's other transactions, and only skips the
 proofs, signatures and transparent scripts that it has already verified for the same transaction.
+
+## Mining on experimental NU8 networks
+
+On an NU8-enabled build, Zebra begins generating ZIP 248 v7 coinbases at the configured NU8
+activation height. Mining software must handle a coinbase bundle instead of a coinbase input
+and use the v7 transaction and authorization digests when changing the coinbase. Use the
+provided coinbase and roots unchanged if the miner only changes the header nonce and solution.
+If the network has a nonzero one-time NU6.1 lockbox disbursement, schedule it before NU8.
+The v7 coinbase can encode a lockbox deposit, not a disbursement from the lockbox.
+
+`getblocktemplate` reports each selected transaction's gross fee and adds
+`coinbasetxn.grossFeeZat` for v7 coinbases. The existing `coinbasetxn.fee` field remains the
+negative amount available to the miner after the ZIP 235 contribution, rounded once over the
+block's aggregate fees. Both fields are in zatoshis. The contextual subsidy and lockbox deposit
+are in the serialized coinbase bundle.
+
+Zebra still supports transparent, Sapling, and unified miner addresses. Unified addresses
+with an Orchard receiver are paid via Ironwood at NU8. Zebra does not configure miner signals
+or a poll digest in templates; it reports them when decoding a coinbase that carries them.
 
 ## Run a mining pool
 

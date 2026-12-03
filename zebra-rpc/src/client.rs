@@ -9,6 +9,9 @@
 
 pub use zebra_chain;
 
+#[cfg(zcash_unstable = "nu8")]
+pub use crate::methods::types::transaction::{CoinbaseMetadata, MinerSignal, ValuePoolDelta};
+
 #[allow(deprecated)]
 pub use crate::methods::{
     hex_data::HexData,

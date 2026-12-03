@@ -20,7 +20,7 @@ use zebra_chain::{
         MIN_TRANSPARENT_TX_SIZE,
     },
 };
-use zebra_consensus::{ShieldedActionCounts, MAX_BLOCK_SIGOPS};
+use zebra_consensus::{error::TransactionError, ShieldedActionCounts, MAX_BLOCK_SIGOPS};
 use zebra_node_services::mempool::TransactionDependencies;
 
 use super::CoinbaseCache;
@@ -46,8 +46,8 @@ type SelectedMempoolTx = VerifiedUnminedTx;
 /// using a fake coinbase transaction and the mempool.
 ///
 /// The sizing coinbase must have at least the bytes, sigops, and shielded components of the
-/// fee-bearing coinbase. Both use the same subsidy and miner parameters; changing only the
-/// reward amount does not change these costs.
+/// fee-bearing coinbase. Both use the same subsidy and miner parameters. A v7 coinbase can
+/// need additional value-pool delta entries once the reward includes fees.
 ///
 /// Returns selected transactions from `mempool_txs`.
 ///
@@ -61,7 +61,7 @@ pub fn select_mempool_transactions(
     mempool_tx_deps: TransactionDependencies,
     coinbase_cache: Option<&CoinbaseCache>,
     parent_nsm_value_balance: Option<Amount<NonNegative>>,
-) -> Vec<SelectedMempoolTx> {
+) -> Result<Vec<SelectedMempoolTx>, TransactionError> {
     if let Some(cache) = coinbase_cache {
         cache.select(height, parent_nsm_value_balance);
     }
@@ -73,22 +73,24 @@ pub fn select_mempool_transactions(
     // balance (its fee is always zero), so it's constant per block. Reuse the same per-block cache
     // as the real coinbase to avoid re-proving a shielded coinbase on every `getblocktemplate`
     // call just to read its size.
-    let fake_coinbase_tx = coinbase_cache
-        .and_then(|cache| cache.get(height, Amount::zero(), parent_nsm_value_balance))
-        .unwrap_or_else(|| {
+    let cached_coinbase_tx = coinbase_cache
+        .and_then(|cache| cache.get(height, Amount::zero(), parent_nsm_value_balance));
+    let fake_coinbase_tx = match cached_coinbase_tx {
+        Some(cb) => cb,
+        None => {
             let cb = TransactionTemplate::new_coinbase_with_parent_pools(
                 net,
                 height,
                 miner_params,
                 Amount::zero(),
                 parent_nsm_value_balance,
-            )
-            .expect("valid coinbase transaction template");
+            )?;
             if let Some(cache) = coinbase_cache {
                 cache.store(height, Amount::zero(), parent_nsm_value_balance, cb.clone());
             }
             cb
-        });
+        }
+    };
 
     let tx_dependencies = mempool_tx_deps.dependencies();
     let (independent_mempool_txs, mut dependent_mempool_txs): (HashMap<_, _>, HashMap<_, _>) =
@@ -116,14 +118,24 @@ pub fn select_mempool_transactions(
     remaining_block_bytes -= Header::serialized_size(net);
     remaining_block_bytes -= max_transaction_count_size();
 
+    let coinbase_size = fake_coinbase_tx.data.as_ref().len();
+    #[cfg(zcash_unstable = "nu8")]
+    let coinbase_size = if fake_coinbase_tx.gross_fee_zat.is_some() {
+        // The fee, coinbase, and miner payout pool can each gain a nonzero delta.
+        // Each entry takes two one-byte CompactSizes and one i64. The entry count
+        // remains a one-byte CompactSize.
+        coinbase_size + 3 * (2 + size_of::<i64>())
+    } else {
+        coinbase_size
+    };
+
     // Reserve every coinbase cost before selecting candidates. Checked subtraction also handles
     // a coinbase that exhausts the byte or sigop budget without wrapping.
-    let Some(block_bytes) = remaining_block_bytes.checked_sub(fake_coinbase_tx.data.as_ref().len())
-    else {
-        return selected_txs;
+    let Some(block_bytes) = remaining_block_bytes.checked_sub(coinbase_size) else {
+        return Ok(selected_txs);
     };
     let Some(block_sigops) = remaining_block_sigops.checked_sub(fake_coinbase_tx.sigops) else {
-        return selected_txs;
+        return Ok(selected_txs);
     };
     let coinbase: Transaction = fake_coinbase_tx
         .data
@@ -131,7 +143,7 @@ pub fn select_mempool_transactions(
         .zcash_deserialize_into()
         .expect("locally constructed coinbase must deserialize");
     if !remaining_shielded.try_add(&coinbase) {
-        return selected_txs;
+        return Ok(selected_txs);
     }
     remaining_block_bytes = block_bytes;
     remaining_block_sigops = block_sigops;
@@ -173,7 +185,7 @@ pub fn select_mempool_transactions(
         );
     }
 
-    selected_txs
+    Ok(selected_txs)
 }
 
 /// Returns the maximum possible serialized size of a block's transaction count, in bytes.
@@ -181,7 +193,7 @@ pub fn select_mempool_transactions(
 /// The transaction count is a CompactSize whose width grows with the count. A serialized
 /// transaction takes at least [`MIN_TRANSPARENT_TX_SIZE`] bytes, so a block can never contain
 /// more than `MAX_BLOCK_BYTES / MIN_TRANSPARENT_TX_SIZE` transactions, which bounds the width.
-fn max_transaction_count_size() -> usize {
+pub(super) fn max_transaction_count_size() -> usize {
     let max_transaction_count: usize = (MAX_BLOCK_BYTES / MIN_TRANSPARENT_TX_SIZE)
         .try_into()
         .expect("fits in memory");

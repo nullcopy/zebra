@@ -7,7 +7,7 @@ use serde_with::{serde_as, DisplayFromStr};
 
 use strum_macros::EnumIter;
 use zcash_address::ZcashAddress;
-use zcash_transparent::coinbase::{MAX_COINBASE_HEIGHT_LEN, MAX_COINBASE_SCRIPT_LEN};
+use zcash_primitives::transaction::coinbase::{MAX_COINBASE_HEIGHT_LEN, MAX_COINBASE_SCRIPT_LEN};
 use zebra_chain::parameters::NetworkKind;
 
 /// The maximum length of the optional, arbitrary data in the script sig field of a coinbase tx.
@@ -40,8 +40,8 @@ pub struct Config {
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub miner_address: Option<ZcashAddress>,
 
-    /// Optional tag that Zebra appends to the coinbase input of every block it builds, after the
-    /// Zebra `🦓` marker and a `: ` separator.
+    /// Optional tag after the Zebra `🦓` marker and a `: ` separator. It is included in the
+    /// legacy coinbase input script or the v7 coinbase data.
     ///
     /// Limited to `MAX_USER_COINBASE_DATA_LEN` bytes.
     pub extra_coinbase_data: Option<ExtraCoinbaseData>,
@@ -73,7 +73,7 @@ impl Config {
     }
 }
 
-/// Operator-configured data appended to the coinbase input of every block Zebra builds, after
+/// Operator-configured data included in the coinbase of every block Zebra builds, after
 /// Zebra's `🦓` marker and `: ` separator.
 ///
 /// Validated on construction to fit within the coinbase data budget, so an oversized value can't
