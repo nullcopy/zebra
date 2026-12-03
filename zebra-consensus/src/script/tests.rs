@@ -135,7 +135,7 @@ fn request(
     Request {
         cached_ffi_transaction: Arc::new(
             CachedFfiTransaction::new(Arc::new(tx.clone()), Arc::new(spent.to_vec()), nu)
-                .expect("the transaction and network upgrade are consistent"),
+                .expect("the transaction, spent outputs and network upgrade are consistent"),
         ),
         input_index,
     }
@@ -206,10 +206,8 @@ async fn cached_script_success_needs_the_same_transaction_spent_outputs_and_inpu
     // Spent outputs that don't match the inputs are rejected instead of panicking.
     let mut extra = spent.clone();
     extra.push(spent[0].clone());
-    cache
-        .oneshot(request(&tx, &extra, nu, 0))
-        .await
-        .expect_err("spent outputs must match the inputs");
+    CachedFfiTransaction::new(Arc::new(tx), Arc::new(extra), nu)
+        .expect_err("spent outputs must match the inputs before script verification");
 }
 
 /// A v4 signature commits to the consensus branch, which a v4 transaction ID does not.
