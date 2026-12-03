@@ -954,6 +954,26 @@ fn nu8_coinbase_pays_sapling_and_ironwood_receivers() {
         assert!(!tx.has_orchard_shielded_data());
         zebra_consensus::transaction::check::coinbase_outputs_are_decryptable(&tx, &net, height)
             .expect("shielded payout is recoverable with the all-zero outgoing viewing key");
+        let txid = tx.hash();
+        let cross_address = tx
+            .ironwood_bundle()
+            .map(|b| b.flags().cross_address_enabled());
+        let json = serde_json::to_value(crate::client::TransactionObject::from_transaction(
+            tx.into(),
+            None,
+            None,
+            &net,
+            None,
+            None,
+            None,
+            txid,
+        ))
+        .unwrap();
+        assert!(json.get("orchard").is_none());
+        assert_eq!(
+            json["ironwood"]["flags"]["enableCrossAddress"].as_bool(),
+            cross_address
+        );
     }
 }
 

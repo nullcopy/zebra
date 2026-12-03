@@ -221,6 +221,8 @@ In an experimental NU8 build, `decoderawtransaction`, verbose `getrawtransaction
   `blockHeight`, `blockSubsidyZat`, `lockboxValueZat`, hex `coinbaseData`, and
   `minerSignals` (`signalCode` and `levelOfSupport`). `pollDigest` is hex and only present
   when there are signals.
+- `orchard` and `ironwood` are present only when the corresponding bundle is present.
+  Their `flags` also report `enableCrossAddress`.
 
 The conventional `locktime` field is zero if there is no encoded lock time. Pre-v7
 transaction objects do not gain these fields. Decoding does not establish that a

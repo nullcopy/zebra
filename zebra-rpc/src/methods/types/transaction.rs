@@ -938,6 +938,12 @@ pub struct OrchardFlags {
     /// Whether Orchard spends are enabled.
     #[serde(rename = "enableSpends")]
     enable_spends: bool,
+    /// Whether an action's spent and output notes may use different expanded receivers.
+    #[cfg(zcash_unstable = "nu8")]
+    #[new(default)]
+    #[serde(rename = "enableCrossAddress", skip_serializing_if = "Option::is_none")]
+    #[getter(copy)]
+    enable_cross_address: Option<bool>,
 }
 
 /// The Orchard action of a transaction.
@@ -983,6 +989,7 @@ pub struct OrchardAction {
 fn orchard_shaped_object(
     bundle: Option<&::orchard::Bundle<::orchard::bundle::Authorized, ZatBalance>>,
     value_balance: Amount<NegativeAllowed>,
+    #[cfg(zcash_unstable = "nu8")] is_v7: bool,
 ) -> Orchard {
     let actions = bundle
         .into_iter()
@@ -1005,7 +1012,12 @@ fn orchard_shaped_object(
         value_balance_zat: value_balance.zatoshis(),
         flags: bundle.map(|bundle| {
             let flags = bundle.flags();
-            OrchardFlags::new(flags.outputs_enabled(), flags.spends_enabled())
+            OrchardFlags {
+                enable_outputs: flags.outputs_enabled(),
+                enable_spends: flags.spends_enabled(),
+                #[cfg(zcash_unstable = "nu8")]
+                enable_cross_address: is_v7.then(|| flags.cross_address_enabled()),
+            }
         }),
         anchor: bundle.map(|bundle| {
             let mut anchor = bundle.anchor().to_bytes();
@@ -1077,6 +1089,15 @@ impl TransactionObject {
         txid: transaction::Hash,
     ) -> Self {
         let block_time = block_time.map(|bt| bt.timestamp());
+        #[cfg(zcash_unstable = "nu8")]
+        let is_v7 = tx.tx_version() == TxVersion::V7;
+        let orchard_bundle = tx.orchard_bundle();
+        // Historically RPC reports an empty Orchard object if there is no bundle.
+        // For v7 the object reflects the actual bundle map.
+        #[cfg(zcash_unstable = "nu8")]
+        let include_orchard = !is_v7 || orchard_bundle.is_some();
+        #[cfg(not(zcash_unstable = "nu8"))]
+        let include_orchard = true;
         Self {
             hex: tx.clone().into(),
             height: if in_active_chain.unwrap_or_default() {
@@ -1224,12 +1245,21 @@ impl TransactionObject {
                 .collect(),
             value_balance: Some(Zec::from(tx.sapling_value_balance().sapling_amount()).lossy_zec()),
             value_balance_zat: Some(tx.sapling_value_balance().sapling_amount().zatoshis()),
-            orchard: Some(orchard_shaped_object(
-                tx.orchard_bundle(),
-                tx.orchard_value_balance().orchard_amount(),
-            )),
+            orchard: include_orchard.then(|| {
+                orchard_shaped_object(
+                    orchard_bundle,
+                    tx.orchard_value_balance().orchard_amount(),
+                    #[cfg(zcash_unstable = "nu8")]
+                    is_v7,
+                )
+            }),
             ironwood: tx.ironwood_bundle().map(|bundle| {
-                orchard_shaped_object(Some(bundle), tx.ironwood_value_balance().ironwood_amount())
+                orchard_shaped_object(
+                    Some(bundle),
+                    tx.ironwood_value_balance().ironwood_amount(),
+                    #[cfg(zcash_unstable = "nu8")]
+                    is_v7,
+                )
             }),
             binding_sig: tx.sapling_bundle().map(|b| {
                 let sig: [u8; 64] = b.authorization().binding_sig.into();
@@ -1261,7 +1291,7 @@ impl TransactionObject {
             block_hash,
             block_time,
             #[cfg(zcash_unstable = "nu8")]
-            value_pool_deltas: (tx.tx_version() == TxVersion::V7).then(|| {
+            value_pool_deltas: is_v7.then(|| {
                 tx.value_pool_deltas()
                     .iter()
                     .map(|(&bundle_type, &(bundle_variant, value))| ValuePoolDelta {
@@ -1274,8 +1304,7 @@ impl TransactionObject {
             #[cfg(zcash_unstable = "nu8")]
             coinbase: tx.coinbase_bundle().map(CoinbaseMetadata::from),
             #[cfg(zcash_unstable = "nu8")]
-            consensus_branch_id: (tx.tx_version() == TxVersion::V7)
-                .then(|| u32::from(tx.consensus_branch_id()).to_be_bytes()),
+            consensus_branch_id: is_v7.then(|| u32::from(tx.consensus_branch_id()).to_be_bytes()),
         }
     }
 

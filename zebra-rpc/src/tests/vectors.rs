@@ -1,7 +1,5 @@
 //! Fixed Zebra RPC serialization test vectors.
 
-use zebra_chain::transaction;
-
 use crate::client::{GetBlockResponse, GetRawTransactionResponse, TransactionObject};
 
 #[test]
@@ -14,32 +12,9 @@ pub fn test_transaction_serialization() {
         hex: vec![0x42].into(),
         height: Some(1),
         confirmations: Some(0),
-        fee: None,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        shielded_spends: Vec::new(),
-        shielded_outputs: Vec::new(),
-        joinsplits: Vec::new(),
-        value_balance: None,
-        value_balance_zat: None,
-        orchard: None,
-        ironwood: None,
-        binding_sig: None,
-        joinsplit_pub_key: None,
-        joinsplit_sig: None,
-        size: None,
-        time: None,
-        txid: transaction::Hash::from([0u8; 32]),
-        in_active_chain: None,
-        auth_digest: None,
-        overwintered: false,
         version: 2,
-        version_group_id: None,
-        lock_time: 0,
-        // Pre-Overwinter V2 transaction: expiryheight should be omitted (matches zcashd)
         expiry_height: None,
-        block_hash: None,
-        block_time: None,
+        ..Default::default()
     }));
 
     assert_eq!(
@@ -49,34 +24,9 @@ pub fn test_transaction_serialization() {
 
     let tx = GetRawTransactionResponse::Object(Box::new(TransactionObject {
         hex: vec![0x42].into(),
-        height: None,
-        confirmations: None,
-        fee: None,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        shielded_spends: Vec::new(),
-        shielded_outputs: Vec::new(),
-        joinsplits: Vec::new(),
-        value_balance: None,
-        value_balance_zat: None,
-        orchard: None,
-        ironwood: None,
-        binding_sig: None,
-        joinsplit_pub_key: None,
-        joinsplit_sig: None,
-        size: None,
-        time: None,
-        txid: transaction::Hash::from([0u8; 32]),
-        in_active_chain: None,
-        auth_digest: None,
-        overwintered: false,
         version: 4,
-        version_group_id: None,
-        lock_time: 0,
-        // Pre-Overwinter V4 transaction: expiryheight should be omitted (matches zcashd)
         expiry_height: None,
-        block_hash: None,
-        block_time: None,
+        ..Default::default()
     }));
 
     assert_eq!(
