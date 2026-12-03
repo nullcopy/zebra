@@ -1009,13 +1009,13 @@ impl ParametersBuilder {
                 .collect()
         });
 
-        if !self
+        let Some(nu8) = self
             .activation_heights
-            .values()
-            .any(|&nu| nu == NetworkUpgrade::Nu8)
-        {
+            .iter()
+            .find_map(|(&height, &nu)| (nu == NetworkUpgrade::Nu8).then_some(height))
+        else {
             return Ok(());
-        }
+        };
         if self.checkpoints.hash(Height::MIN) != Some(self.genesis_hash) {
             return Err(ParametersBuilderError::CheckpointGenesisMismatch);
         }
@@ -1026,6 +1026,15 @@ impl ParametersBuilder {
         {
             return Err(ParametersBuilderError::PublicTestnetCheckpointsAtNu8);
         }
+        let network = self.to_network_unchecked();
+        if self
+            .checkpoints
+            .min_height_in_range(network.mandatory_checkpoint_height()..nu8)
+            .is_none()
+        {
+            return Err(ParametersBuilderError::NoMandatoryCheckpointBeforeNu8);
+        }
+
         Ok(())
     }
 

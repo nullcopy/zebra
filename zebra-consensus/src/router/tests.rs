@@ -17,6 +17,59 @@ use zebra_test::transcript::{ExpectedTranscriptError, Transcript};
 
 use super::*;
 
+#[cfg(zcash_unstable = "nu8")]
+#[test]
+fn checkpoint_sync_stops_before_nu8() {
+    use zebra_chain::parameters::testnet::{
+        ConfiguredActivationHeights, ConfiguredCheckpoints, Parameters, RegtestParameters,
+    };
+
+    let genesis = Network::new_regtest(RegtestParameters::default()).genesis_hash();
+    let checkpoints = |heights: Vec<_>| {
+        ConfiguredCheckpoints::HeightsAndHashes(
+            std::iter::once((Height(0), genesis))
+                .chain(
+                    heights
+                        .into_iter()
+                        .map(|height: u8| (Height(u32::from(height)), block::Hash([height; 32]))),
+                )
+                .collect(),
+        )
+    };
+    let params = |heights| RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            canopy: Some(3),
+            nu8: Some(5),
+            ..Default::default()
+        },
+        checkpoints: Some(checkpoints(heights)),
+        ..Default::default()
+    };
+
+    let network = Network::new_regtest(params(vec![2, 4, 5, 6]));
+    let (list, max) = init_checkpoint_list(
+        Config {
+            checkpoint_sync: true,
+        },
+        &network,
+    );
+    assert_eq!(max, Height(4));
+    assert_eq!(list.max_height(), Height(4));
+
+    let (_, max) = init_checkpoint_list(
+        Config {
+            checkpoint_sync: false,
+        },
+        &network,
+    );
+    assert_eq!(max, Height(2));
+
+    let error = Parameters::new_regtest(params(vec![5, 6])).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("mandatory height and before NU8"));
+}
+
 /// The timeout we apply to each verify future during testing.
 ///
 /// The checkpoint verifier uses `tokio::sync::oneshot` channels as futures.

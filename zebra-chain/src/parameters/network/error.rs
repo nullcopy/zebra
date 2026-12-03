@@ -137,6 +137,13 @@ pub enum ParametersBuilderError {
     #[non_exhaustive]
     InsufficientCheckpointCoverage,
 
+    /// NU8 blocks must be semantically verified, so a post-activation checkpoint
+    /// cannot cover the historical blocks requiring checkpoint verification.
+    #[cfg(zcash_unstable = "nu8")]
+    #[error("NU8 networks require a checkpoint at or above the mandatory height and before NU8")]
+    #[non_exhaustive]
+    NoMandatoryCheckpointBeforeNu8,
+
     /// An NU8 network uses a public Testnet checkpoint beyond genesis.
     #[cfg(zcash_unstable = "nu8")]
     #[error("configured NU8 networks cannot use public Testnet checkpoints beyond genesis; configure checkpoints for this chain")]

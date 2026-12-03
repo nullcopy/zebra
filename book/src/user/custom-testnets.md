@@ -67,8 +67,10 @@ For a configured Testnet, use distinct wire magic, private peers, and checkpoint
 data for that chain. On any NU8 network, checkpoints must start with that
 network's genesis hash. Do not use the built-in public Testnet checkpoint list
 (`checkpoints = true`) or copy public Testnet checkpoint hashes beyond genesis
-into a file or an inline list, even for heights before NU8 activation. A
-genesis-only or custom checkpoint list is supported.
+into a file or an inline list, even for heights before NU8 activation.
+At least one checkpoint must cover the mandatory historical checkpoint height
+before NU8. NU8 and later blocks receive full verification even if the custom
+list contains later checkpoints.
 
 ## Usage
 

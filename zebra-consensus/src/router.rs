@@ -502,6 +502,27 @@ pub fn init_checkpoint_list(config: Config, network: &Network) -> (Arc<Checkpoin
     //       Instead, cache the checkpoint list for each `network`.
     let list = network.checkpoint_list();
 
+    #[cfg(zcash_unstable = "nu8")]
+    let nu8_activation = network
+        .activation_list()
+        .into_iter()
+        .find_map(|(height, nu)| {
+            (nu == zebra_chain::parameters::NetworkUpgrade::Nu8).then_some(height)
+        });
+
+    #[cfg(zcash_unstable = "nu8")]
+    let list = match nu8_activation {
+        Some(activation) if list.max_height() >= activation => Arc::new(
+            CheckpointList::from_list(
+                list.iter()
+                    .take_while(|(height, _)| **height < activation)
+                    .map(|(height, hash)| (*height, *hash)),
+            )
+            .expect("the validated checkpoint list retains genesis before NU8"),
+        ),
+        _ => list,
+    };
+
     let max_checkpoint_height = if config.checkpoint_sync {
         list.max_height()
     } else {
