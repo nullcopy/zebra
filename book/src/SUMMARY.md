@@ -45,6 +45,7 @@
   - [Doing Mass Renames](dev/mass-renames.md)
   - [Updating the ECC dependencies](dev/ecc-updates.md)
   - [Refactoring Consensus-Critical Code](dev/consensus-refactors.md)
+  - [ZIP 248 consensus rules](dev/zip248-consensus.md)
   - [Running a Private Testnet Test](dev/private-testnet.md)
   - [Zebra crates](dev/crate-owners.md)
   - [Zebra RFCs](dev/rfcs.md)
