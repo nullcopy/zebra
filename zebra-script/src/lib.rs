@@ -26,6 +26,16 @@ use zebra_chain::{
     transparent,
 };
 
+/// Returns the consensus script rules for the transaction format.
+fn script_flags(_transaction_version: u32) -> Flags {
+    let base = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
+    #[cfg(zcash_unstable = "nu8")]
+    if _transaction_version == 7 {
+        return base | Flags::SigHashAllOnly;
+    }
+    base
+}
+
 /// Errors from transaction preparation and script verification.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
@@ -156,10 +166,9 @@ impl CachedFfiTransaction {
     ///
     /// It commits to the transaction's [`UnminedTxId`], whose legacy hash or authorizing data
     /// digest covers every signature script, to the consensus branch ID that sighashes are
-    /// computed under, and to the number of spent outputs and each one's value and length-prefixed
-    /// `scriptPubKey`, in input order. The script verification flags are fixed, so they need no
-    /// commitment. Callers can remember a successful [`Self::is_valid`] under this digest and the
-    /// input index.
+    /// computed under, to the script verification flags, and to the number of spent outputs and
+    /// each one's value and length-prefixed `scriptPubKey`, in input order. Callers can remember
+    /// a successful [`Self::is_valid`] under this digest and the input index.
     ///
     /// [`Self::new`] computes the digest alongside the sighash precomputation, so this only copies
     /// it. It is `None` for coinbase transactions, transactions without transparent inputs, spent
@@ -189,6 +198,11 @@ impl CachedFfiTransaction {
             }
         }
         writer.write_all(&u32::from(branch_id).to_le_bytes())?;
+        writer.write_all(
+            &script_flags(self.transaction.version())
+                .bits()
+                .to_le_bytes(),
+        )?;
         CompactSizeMessage::try_from(self.all_previous_outputs.len())?
             .zcash_serialize(&mut writer)?;
         for output in self.all_previous_outputs.iter() {
@@ -230,7 +244,7 @@ impl CachedFfiTransaction {
         } = previous_output;
         let script_pub_key: &[u8] = lock_script.as_raw_bytes();
 
-        let flags = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
+        let flags = script_flags(self.transaction.version());
 
         let lock_time = self.transaction.raw_lock_time();
         let txin = self.vin().get(input_index).ok_or(Error::TxIndex)?;

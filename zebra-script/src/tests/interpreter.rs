@@ -11,6 +11,23 @@ use zebra_chain::{
 
 use crate::{legacy_sigop_count, CachedFfiTransaction, Error};
 
+#[cfg(zcash_unstable = "nu8")]
+mod nu8;
+
+#[test]
+fn script_flags_follow_the_transaction_version() {
+    use zcash_script::interpreter::Flags;
+
+    let base = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
+    for version in 1..=6 {
+        assert_eq!(crate::script_flags(version), base);
+    }
+    #[cfg(zcash_unstable = "nu8")]
+    assert_eq!(crate::script_flags(7), base | Flags::SigHashAllOnly);
+    #[cfg(not(zcash_unstable = "nu8"))]
+    assert_eq!(crate::script_flags(7), base);
+}
+
 /// Returns a v5 transaction with one input for each of `unlock_scripts`, and one output.
 fn spend(unlock_scripts: &[&[u8]]) -> Transaction {
     let inputs = unlock_scripts
