@@ -438,12 +438,14 @@ async fn mixed_nu8_block_checks_gross_fees_with_and_without_mempool_reuse() {
             _ => panic!("unexpected state request: {request:?}"),
         }))
     }));
-    let verifier = transaction::MempoolTxVerifier::new_for_tests(&network, state.clone());
+    let mut verifier = transaction::MempoolTxVerifier::new_for_tests(&network, state.clone());
     let mut entries = Vec::new();
     for spend in &spends {
         let mut entry = verifier
-            .clone()
-            .oneshot(transaction::MempoolRequest {
+            .ready()
+            .await
+            .unwrap()
+            .call(transaction::MempoolRequest {
                 transaction: spend.clone().into(),
                 height,
             })
