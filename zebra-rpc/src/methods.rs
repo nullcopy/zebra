@@ -227,7 +227,7 @@ impl Nu8RpcServer for Nu8RpcImpl {
         &self,
         hexstring: String,
     ) -> Result<Box<serde_json::value::RawValue>> {
-        let max_hex_bytes = MAX_BLOCK_BYTES * 2;
+        let max_hex_bytes = block::MAX_BLOCK_BYTES * 2;
         if u64::try_from(hexstring.len()).map_misc_error()? > max_hex_bytes {
             return Err(ErrorObject::owned(
                 i32::from(server::error::LegacyCode::Deserialization),
